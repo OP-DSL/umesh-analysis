@@ -150,7 +150,7 @@ public:
 
     // Record original RecordType names on hlfir.designate, fir.field_index, and
     // fir.insert_value / fir.extract_value BEFORE replacing types so we can
-    // update field name strings accurately!
+    // update field name strings accurately (and prune unused OOP struct fields)!
     std::unordered_map<mlir::Operation *, std::pair<std::string, std::string>>
         designateCompOrigins;
     std::unordered_map<mlir::Operation *, std::pair<std::string, std::string>>
@@ -158,19 +158,33 @@ public:
     std::unordered_map<mlir::Operation *,
                        std::vector<std::pair<size_t, std::pair<std::string, std::string>>>>
         coorFieldOrigins;
+    referencedFields_.clear();
+    unsafeToDropFields_.clear();
+
+    auto markTypeUnsafe = [&](mlir::Type ty) {
+      if (!ty)
+        return;
+      auto ti = inspectFortranType(ty);
+      if (ti.isDerivedType && !ti.derivedTypeName.empty())
+        unsafeToDropFields_.insert(ti.derivedTypeName);
+    };
+
     mod.walk([&](mlir::Operation *op) {
       if (auto des = llvm::dyn_cast<hlfir::DesignateOp>(op)) {
         if (auto comp = des.getComponent()) {
           auto memTyInfo = inspectFortranType(des.getMemref().getType());
           if (memTyInfo.isDerivedType) {
-            designateCompOrigins[op] = {memTyInfo.derivedTypeName,
-                                        comp->getValue().str()};
+            std::string fn = comp->getValue().str();
+            designateCompOrigins[op] = {memTyInfo.derivedTypeName, fn};
+            referencedFields_[memTyInfo.derivedTypeName].insert(fn);
           }
         }
       } else if (auto fi = llvm::dyn_cast<fir::FieldIndexOp>(op)) {
         if (auto recTy = llvm::dyn_cast<fir::RecordType>(fi.getOnType())) {
-          fieldIndexOrigins[op] = {recTy.getName().str(),
-                                   fi.getFieldId().str()};
+          std::string rn = recTy.getName().str();
+          std::string fn = fi.getFieldId().str();
+          fieldIndexOrigins[op] = {rn, fn};
+          referencedFields_[rn].insert(fn);
         }
       } else if (llvm::isa<fir::InsertValueOp, fir::ExtractValueOp>(op)) {
         if (auto coor = op->getAttrOfType<mlir::ArrayAttr>("coor")) {
@@ -185,11 +199,28 @@ public:
                     recName = rt.getName().str();
                 }
               }
-              entries.push_back({i, {recName, sa.getValue().str()}});
+              std::string fn = sa.getValue().str();
+              entries.push_back({i, {recName, fn}});
+              if (!recName.empty())
+                referencedFields_[recName].insert(fn);
+            } else if (llvm::isa<mlir::IntegerAttr>(coor[i])) {
+              // Integer-indexed aggregate access -> keep field ordinals intact
+              if (op->getNumOperands() > 0)
+                markTypeUnsafe(op->getOperand(0).getType());
             }
           }
           if (!entries.empty())
             coorFieldOrigins[op] = std::move(entries);
+        }
+      } else if (auto coord = llvm::dyn_cast<fir::CoordinateOp>(op)) {
+        markTypeUnsafe(coord.getRef().getType());
+      } else if (auto g = llvm::dyn_cast<fir::GlobalOp>(op)) {
+        if (g.getInitVal().has_value() || !g.getRegion().empty())
+          markTypeUnsafe(g.getType());
+      } else if (llvm::isa<fir::TypeInfoOp>(op)) {
+        for (auto na : op->getAttrs()) {
+          if (auto ta = llvm::dyn_cast<mlir::TypeAttr>(na.getValue()))
+            markTypeUnsafe(ta.getValue());
         }
       }
     });
@@ -399,10 +430,24 @@ private:
       }
       fir::RecordType::TypeVector anonFields;
       size_t fIdx = 0;
+      const auto refIt = referencedFields_.find(origName);
+      bool canDropUnused =
+          opts_.pruneUnusedRecordFields && !unsafeToDropFields_.count(origName);
+      bool canStubUnused =
+          opts_.pruneUnusedRecordFields && unsafeToDropFields_.count(origName);
       for (const auto &[fName, fTy] : origRec.getTypeList()) {
+        bool isReferenced =
+            (refIt != referencedFields_.end() && refIt->second.count(fName));
+        if (canDropUnused && !isReferenced)
+          continue;
         std::string an = "f" + std::to_string(fIdx++);
         fieldNameMap_[origName + "::" + fName] = an;
-        anonFields.emplace_back(an, replacer.replace(fTy));
+        if (canStubUnused && !isReferenced &&
+            inspectFortranType(fTy).isDerivedType) {
+          anonFields.emplace_back(an, mlir::IntegerType::get(ctx_, 8));
+        } else {
+          anonFields.emplace_back(an, replacer.replace(fTy));
+        }
       }
       if (!anonRec.isFinalized()) {
         if (origRec.isPacked())
@@ -424,6 +469,8 @@ private:
   std::unordered_map<std::string, std::string> varMap_;
   std::unordered_map<std::string, fir::RecordType> recMap_;
   std::unordered_map<std::string, std::string> fieldNameMap_;
+  std::unordered_map<std::string, std::set<std::string>> referencedFields_;
+  std::set<std::string> unsafeToDropFields_;
 };
 
 } // namespace

@@ -42,6 +42,8 @@ inline constexpr const char *E_MAP_SET_MISMATCH = "E_MAP_SET_MISMATCH";
 inline constexpr const char *E_INDIRECT_RW_CONFLICT = "E_INDIRECT_RW_CONFLICT";
 inline constexpr const char *E_INDIRECT_WRITE_CONFLICT =
     "E_INDIRECT_WRITE_CONFLICT";
+inline constexpr const char *E_PERMUTATION_INDIRECT_WRITE =
+    "E_PERMUTATION_INDIRECT_WRITE";
 inline constexpr const char *E_LOOP_CARRIED_DEP = "E_LOOP_CARRIED_DEP";
 inline constexpr const char *E_ARGMIN_ARGMAX_REDUCTION =
     "E_ARGMIN_ARGMAX_REDUCTION";

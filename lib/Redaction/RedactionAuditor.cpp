@@ -145,7 +145,8 @@ const std::unordered_set<std::string> &getSyntaxAllowlist() {
       "e_variable_arity_csr", "e_linked_list_traversal",
       "e_signed_dual_purpose_map", "e_runtime_component_index",
       "e_map_set_mismatch", "e_indirect_rw_conflict",
-      "e_indirect_write_conflict", "e_loop_carried_dep",
+      "e_indirect_write_conflict", "e_permutation_indirect_write",
+      "e_loop_carried_dep",
       "e_argmin_argmax_reduction", "e_stencil_shifted_index",
       "e_non_affine_index", "e_inverted_arity_outer_loop",
       "e_dynamic_set_iteration", "e_dynamic_alloc_in_loop", "e_io_in_loop",
@@ -424,7 +425,10 @@ exportRedactedDiagnosticBundle(const WholeProgram &wp,
     registerAllFUADialects(anonReg);
     mlir::MLIRContext isolatedCtx(anonReg);
     isolatedCtx.allowUnregisteredDialects();
-    auto reproMod = extractMinimalAnonymizedReproducer(origFn, wp, isolatedCtx);
+    AnonymizeOptions reproAnonOpts;
+    reproAnonOpts.pruneUnusedRecordFields = true;
+    auto reproMod = extractMinimalAnonymizedReproducer(
+        origFn, wp, isolatedCtx, reproAnonOpts);
 
     bool okVerify = mlir::succeeded(mlir::verify(*reproMod));
 

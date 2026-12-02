@@ -66,7 +66,8 @@ bool isOnlyPermutationNearMiss(const AnalyzedLoop &lp) {
     return false;
   bool sawPerm = false;
   for (const auto &iss : lp.issues) {
-    if (iss.code == diag::E_DOUBLE_INDIRECTION_PERMUTATION)
+    if (iss.code == diag::E_DOUBLE_INDIRECTION_PERMUTATION ||
+        iss.code == diag::E_PERMUTATION_INDIRECT_WRITE)
       sawPerm = true;
     else if (iss.code != diag::E_INVERTED_ARITY_OUTER_LOOP &&
              iss.code != diag::E_DYNAMIC_SET_ITERATION)
@@ -208,10 +209,25 @@ UMeshEmitStats emitUMeshMLIR(const MeshModel &model, llvm::raw_ostream &os,
       // Determine effective indirection (dropping outer permutation map if relaxed)
       std::vector<std::string> effMapKeys = acc.mapChainKeys;
       std::vector<std::string> effMapNames = acc.mapChainNames;
-      if (entry.relaxedPerm && effMapKeys.size() == 2) {
-        effMapKeys.erase(effMapKeys.begin());
-        if (effMapNames.size() == 2)
-          effMapNames.erase(effMapNames.begin());
+      if (entry.relaxedPerm && !effMapKeys.empty()) {
+        bool firstIsPerm = (effMapKeys.size() == 2);
+        if (!firstIsPerm) {
+          if (auto mIt = model.mapByStorageId.find(effMapKeys.front());
+              mIt != model.mapByStorageId.end() &&
+              model.maps[mIt->second].kind == mlir::op2map::MapKind::permutation) {
+            firstIsPerm = true;
+          } else if (!effMapNames.empty()) {
+            std::string low = llvm::StringRef(effMapNames.front()).lower();
+            if (low.find("sort") != std::string::npos ||
+                low.find("perm") != std::string::npos)
+              firstIsPerm = true;
+          }
+        }
+        if (firstIsPerm) {
+          effMapKeys.erase(effMapKeys.begin());
+          if (!effMapNames.empty())
+            effMapNames.erase(effMapNames.begin());
+        }
       }
       // Skip the permutation map read itself when relaxed
       if (entry.relaxedPerm && effMapKeys.empty()) {

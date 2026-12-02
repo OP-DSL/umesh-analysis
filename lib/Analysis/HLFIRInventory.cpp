@@ -340,14 +340,20 @@ ExprPtr evalExtentExpr(mlir::Value v, const FunctionInventory &inv, int depth) {
     mlir::Value addr = ld.getMemref();
     if (const auto *var = inv.lookupVar(addr))
       return SymbolicExpr::makeScalar(var->canonicalKey, var->shortName);
-    // Component reference path: runtime%sizes%nel
+    // Component reference path: runtime%sizes%nel or Grid%region%f_cell
     if (auto des = addr.getDefiningOp<hlfir::DesignateOp>()) {
       std::vector<std::string> path;
       mlir::Value cur = addr;
-      while (auto d = cur.getDefiningOp<hlfir::DesignateOp>()) {
-        if (d.getComponent().has_value())
-          path.push_back(d.getComponent()->str());
-        cur = d.getMemref();
+      int guard = 0;
+      while (cur && guard++ < 12) {
+        cur = inv.resolveLocalPointer(cur);
+        if (auto d = cur.getDefiningOp<hlfir::DesignateOp>()) {
+          if (d.getComponent().has_value())
+            path.push_back(d.getComponent()->str());
+          cur = unwrapHLFIRValue(d.getMemref());
+          continue;
+        }
+        break;
       }
       if (!path.empty()) {
         std::reverse(path.begin(), path.end());
@@ -355,7 +361,11 @@ ExprPtr evalExtentExpr(mlir::Value v, const FunctionInventory &inv, int depth) {
         std::string rootKey;
         if (const auto *baseVar = inv.lookupVar(cur)) {
           rootName = baseVar->shortName;
-          rootKey = baseVar->canonicalKey;
+          if (!baseVar->isGlobal && baseVar->typeInfo.isDerivedType &&
+              !baseVar->typeInfo.derivedTypeName.empty())
+            rootKey = "component:" + baseVar->typeInfo.derivedTypeName;
+          else
+            rootKey = baseVar->canonicalKey;
         }
         std::string fullName = rootName;
         std::string fullKey = rootKey;
@@ -411,6 +421,22 @@ const DeclaredVarInfo *FunctionInventory::lookupDummyArg(int argIdx) const {
   if (it != argIdxToVarIdx.end())
     return &vars[it->second];
   return nullptr;
+}
+
+mlir::Value FunctionInventory::resolveLocalPointer(mlir::Value v,
+                                                   int depth) const {
+  if (!v || depth > 8)
+    return v;
+  mlir::Value cur = unwrapHLFIRValue(v);
+  if (auto it = localPtrAliases.find(cur.getAsOpaquePointer());
+      it != localPtrAliases.end() && it->second != cur) {
+    return resolveLocalPointer(it->second, depth + 1);
+  }
+  if (auto it = localPtrAliases.find(v.getAsOpaquePointer());
+      it != localPtrAliases.end() && it->second != v) {
+    return resolveLocalPointer(it->second, depth + 1);
+  }
+  return v;
 }
 
 static std::vector<CFGNaturalLoop> detectCFGLoops(mlir::func::FuncOp funcOp) {
@@ -590,6 +616,79 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
       auto ops = ss.getPairs();
       for (size_t i = 1; i < ops.size(); i += 2)
         var.declaredExtents.push_back(evalExtentExpr(ops[i], inv));
+    }
+  }
+
+  // Step 2b: Detect local Fortran pointer associations (`p => Grid % faces_c`,
+  // `Grid => Flow % pnt_grid`). Flang lowers these as:
+  //   %val = fir.rebox/fir.embox(fir.load %src) -> fir.store %val to %ptrVar
+  {
+    std::unordered_map<size_t, mlir::Value> ptrCandidates;
+    std::unordered_set<size_t> ambiguousPtrs;
+
+    auto extractPointerTarget = [](mlir::Value rhs) -> mlir::Value {
+      mlir::Value cur = rhs;
+      int guard = 0;
+      while (cur && guard++ < 12) {
+        if (cur.getDefiningOp<fir::ZeroOp>() ||
+            cur.getDefiningOp<fir::AbsentOp>())
+          return nullptr;
+        if (auto rebox = cur.getDefiningOp<fir::ReboxOp>()) {
+          cur = rebox.getBox();
+          continue;
+        }
+        if (auto embox = cur.getDefiningOp<fir::EmboxOp>()) {
+          cur = embox.getMemref();
+          continue;
+        }
+        if (auto conv = cur.getDefiningOp<fir::ConvertOp>()) {
+          cur = conv.getValue();
+          continue;
+        }
+        if (auto ld = cur.getDefiningOp<fir::LoadOp>()) {
+          cur = ld.getMemref();
+          continue;
+        }
+        if (auto nr = cur.getDefiningOp<hlfir::NoReassocOp>()) {
+          cur = nr.getVal();
+          continue;
+        }
+        break;
+      }
+      return cur;
+    };
+
+    funcOp.walk([&](fir::StoreOp st) {
+      // Only consider stores to local Fortran pointer variables (not inside loops).
+      if (st->getParentOfType<fir::DoLoopOp>())
+        return;
+      const DeclaredVarInfo *dstVar = inv.lookupVar(st.getMemref());
+      if (!dstVar || !dstVar->isPointer || dstVar->isGlobal ||
+          dstVar->dummyArgIdx >= 0)
+        return;
+      mlir::Value target = extractPointerTarget(st.getValue());
+      if (!target)
+        return;
+      size_t varIdx = static_cast<size_t>(dstVar - inv.vars.data());
+      if (ambiguousPtrs.count(varIdx))
+        return;
+      auto it = ptrCandidates.find(varIdx);
+      if (it == ptrCandidates.end()) {
+        ptrCandidates[varIdx] = target;
+      } else if (it->second != target) {
+        ambiguousPtrs.insert(varIdx);
+        ptrCandidates.erase(it);
+      }
+    });
+
+    for (const auto &[varIdx, target] : ptrCandidates) {
+      const DeclaredVarInfo &v = inv.vars[varIdx];
+      if (v.hlfirBase)
+        inv.localPtrAliases[v.hlfirBase.getAsOpaquePointer()] = target;
+      if (v.firBase)
+        inv.localPtrAliases[v.firBase.getAsOpaquePointer()] = target;
+      if (v.memref)
+        inv.localPtrAliases[v.memref.getAsOpaquePointer()] = target;
     }
   }
 

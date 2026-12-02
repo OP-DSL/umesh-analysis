@@ -429,32 +429,98 @@ private:
     return SymbolicExpr::makeScalar(outKey, outName);
   }
 
-  std::optional<BaseArrayRef> resolveArrayValue(mlir::Value val) const {
+  std::optional<BaseArrayRef> resolveArrayValue(mlir::Value val,
+                                                int depth = 0) const {
+    if (!val || depth > 12)
+      return std::nullopt;
+    // Follow local Fortran pointer associations (`faces_c => Grid % faces_c`)
+    mlir::Value resolved = inv_.resolveLocalPointer(val);
+    if (resolved && resolved != val)
+      return resolveArrayValue(resolved, depth + 1);
+
     mlir::Value cur = unwrapHLFIRValue(val);
+    if (cur != val) {
+      mlir::Value curResolved = inv_.resolveLocalPointer(cur);
+      if (curResolved && curResolved != cur)
+        return resolveArrayValue(curResolved, depth + 1);
+    }
     // Unwrap nested slice hlfir.designate (e.g. inside hlfir.elemental indexing `elarray(:, iel)`).
     if (auto des = cur.getDefiningOp<hlfir::DesignateOp>()) {
       if (!des.getIndices().empty() && !des.getComponent().has_value())
-        return resolveArrayValue(des.getMemref());
+        return resolveArrayValue(des.getMemref(), depth + 1);
     }
-    // Check component designation of array component: e.g. hydro%kappareg
+    // Check component designation of array component: e.g. hydro%kappareg or Grid%faces_c
     if (auto des = cur.getDefiningOp<hlfir::DesignateOp>()) {
       if (des.getComponent().has_value() && des.getIndices().empty()) {
         std::vector<std::string> path;
         mlir::Value root = cur;
-        while (auto d = root.getDefiningOp<hlfir::DesignateOp>()) {
-          if (d.getComponent().has_value())
-            path.push_back(d.getComponent()->str());
-          root = unwrapHLFIRValue(d.getMemref());
+        std::string stoppedPtrRecType;
+        int guard = 0;
+        while (root && guard++ < 12) {
+          mlir::Value pr = inv_.resolveLocalPointer(root);
+          if (pr && pr != root) {
+            root = pr;
+            continue;
+          }
+          if (auto d = root.getDefiningOp<hlfir::DesignateOp>()) {
+            if (d.getComponent().has_value())
+              path.push_back(d.getComponent()->str());
+            // If `d`'s memref was loaded from a pointer-to-derived-type component
+            // (e.g., `Flow % pnt_grid % faces_c` where `pnt_grid` is `type(Grid_Type), pointer`),
+            // stop at the pointed-to Grid_Type so all pointers to the shared Grid unify!
+            mlir::Value rawMem = d.getMemref();
+            if (auto ptrLd = rawMem.getDefiningOp<fir::LoadOp>()) {
+              auto ptrMemInfo = inspectFortranType(ptrLd.getMemref().getType());
+              if (ptrMemInfo.isPointer && ptrMemInfo.isDerivedType &&
+                  !ptrMemInfo.derivedTypeName.empty()) {
+                mlir::Value ptrSrc = unwrapHLFIRValue(ptrLd.getMemref());
+                if (auto pDes = ptrSrc.getDefiningOp<hlfir::DesignateOp>();
+                    pDes && pDes.getComponent().has_value()) {
+                  stoppedPtrRecType = ptrMemInfo.derivedTypeName;
+                  break;
+                }
+              }
+            }
+            root = unwrapHLFIRValue(rawMem);
+            continue;
+          }
+          break;
         }
         std::reverse(path.begin(), path.end());
         BaseArrayRef ref;
         ref.typeInfo = inspectFortranType(des.getType());
-        if (const auto *baseVar = inv_.lookupVar(root)) {
-          ref.key = baseVar->canonicalKey;
+        std::string origVarKey;
+        if (!stoppedPtrRecType.empty()) {
+          ref.key = "component:" + stoppedPtrRecType;
+          std::string shortRec = demangleFlangSymbol(stoppedPtrRecType);
+          auto sep = shortRec.rfind("::");
+          if (sep != std::string::npos)
+            shortRec = shortRec.substr(sep + 2);
+          ref.name = shortRec;
+        } else if (const auto *baseVar = inv_.lookupVar(root)) {
+          origVarKey = baseVar->canonicalKey;
           ref.name = baseVar->shortName;
           ref.dummyArgIdx = baseVar->dummyArgIdx;
           ref.isGlobal = baseVar->isGlobal;
+          // Canonicalize non-global derived-type component keys by root RecordType
+          // so `Grid % faces_c` unifies across all procedures regardless of dummy arg name!
+          if (!baseVar->isGlobal && baseVar->typeInfo.isDerivedType &&
+              !baseVar->typeInfo.derivedTypeName.empty()) {
+            ref.key = "component:" + baseVar->typeInfo.derivedTypeName;
+          } else {
+            ref.key = baseVar->canonicalKey;
+          }
         }
+        // Check if the root variable itself was remapped by InterproceduralBinding
+        std::string rootRemappedKey;
+        if (!origVarKey.empty()) {
+          if (auto it = opts_.varKeyRemap.find(origVarKey);
+              it != opts_.varKeyRemap.end())
+            rootRemappedKey = it->second;
+        }
+        if (!rootRemappedKey.empty())
+          ref.key = rootRemappedKey;
+
         for (const auto &f : path) {
           if (!ref.key.empty())
             ref.key += "%";
@@ -1291,19 +1357,58 @@ private:
         }
       }
       // Check OP2 indirect write restrictions!
+      // A 1-to-1 permutation map (e.g., `iel = ielsort(ii)`) writes a distinct
+      // target per iteration -> no real race; treat as a permutation near-miss.
+      bool mapIsPermutation = false;
+      if (!chain.empty()) {
+        const auto &mRef = chain.back();
+        if (opts_.isPermutationMap &&
+            opts_.isPermutationMap(mRef.arrayKey, mRef.arrayName)) {
+          mapIsPermutation = true;
+        } else {
+          std::string low = llvm::StringRef(mRef.arrayName).lower();
+          if (mRef.node && mRef.node->subscripts.size() == 1 &&
+              (low.find("sort") != std::string::npos ||
+               low.find("perm") != std::string::npos))
+            mapIsPermutation = true;
+        }
+      }
       if (mode == mlir::op2map::AccessMode::write) {
-        addIssueUnique(result_.issues,
-                       {diag::E_INDIRECT_WRITE_CONFLICT,
-                        DiagnosticSeverity::Error,
-                        "Non-reduction indirect WRITE to '" + base.name +
-                            "' (potential race)",
-                        anchorOp->getName().getStringRef().str()});
+        if (mapIsPermutation) {
+          addIssueUnique(result_.issues,
+                         {diag::E_PERMUTATION_INDIRECT_WRITE,
+                          DiagnosticSeverity::Warning,
+                          "Indirect WRITE to '" + base.name +
+                              "' via permutation map '" +
+                              (chain.empty() ? "?" : chain.back().arrayName) +
+                              "' (bijective; drop permutation to make direct)",
+                          anchorOp->getName().getStringRef().str()});
+        } else {
+          addIssueUnique(result_.issues,
+                         {diag::E_INDIRECT_WRITE_CONFLICT,
+                          DiagnosticSeverity::Error,
+                          "Non-reduction indirect WRITE to '" + base.name +
+                              "' (potential race)",
+                          anchorOp->getName().getStringRef().str()});
+        }
       } else if (mode == mlir::op2map::AccessMode::rw) {
-        addIssueUnique(result_.issues,
-                       {diag::E_INDIRECT_RW_CONFLICT, DiagnosticSeverity::Error,
-                        "Non-reduction indirect RW on '" + base.name +
-                            "' (potential race)",
-                        anchorOp->getName().getStringRef().str()});
+        if (mapIsPermutation) {
+          addIssueUnique(result_.issues,
+                         {diag::E_PERMUTATION_INDIRECT_WRITE,
+                          DiagnosticSeverity::Warning,
+                          "Indirect RW on '" + base.name +
+                              "' via permutation map '" +
+                              (chain.empty() ? "?" : chain.back().arrayName) +
+                              "' (bijective; drop permutation to make direct)",
+                          anchorOp->getName().getStringRef().str()});
+        } else {
+          addIssueUnique(result_.issues,
+                         {diag::E_INDIRECT_RW_CONFLICT,
+                          DiagnosticSeverity::Error,
+                          "Non-reduction indirect RW on '" + base.name +
+                              "' (potential race)",
+                          anchorOp->getName().getStringRef().str()});
+        }
       }
     } else {
       // Depth >= 2: Double (or deeper) indirection!
@@ -1796,6 +1901,7 @@ classifyAnalyzedLoop(const AnalyzedLoop &loop) {
         iss.code == diag::E_GLOBAL_STATE_MUTATION) {
       hasHardNonOP2 = true;
     } else if (iss.code == diag::E_DOUBLE_INDIRECTION_PERMUTATION ||
+               iss.code == diag::E_PERMUTATION_INDIRECT_WRITE ||
                iss.code == diag::E_ARGMIN_ARGMAX_REDUCTION ||
                iss.code == diag::E_RUNTIME_COMPONENT_INDEX ||
                iss.code == diag::E_INVERTED_ARITY_OUTER_LOOP ||
@@ -1904,6 +2010,69 @@ analyzeFunctionLoops(const FunctionInventory &inv,
     if (loop.upperBound && loop.upperBound->kind == ExprKind::ScalarVar) {
       loop.inferredExtentKey = loop.upperBound->canonicalKey;
       loop.inferredExtentName = loop.upperBound->name;
+      loop.isMeshCandidate = true;
+    } else if (loop.upperBound &&
+               loop.upperBound->kind == ExprKind::ArrayRead &&
+               !loop.upperBound->name.empty()) {
+      // Region/zone slice range bounds such as:
+      //   do c = Grid%region%f_cell(n_regions), Grid%region%l_cell(n_regions)
+      //   do s = Grid%region%f_face(reg),       Grid%region%l_face(reg)
+      // Treat as a mesh-subset iteration range keyed by the upper range array
+      // and its loop-invariant selector!
+      std::string arrLeaf = loop.upperBound->name;
+      auto pPos = arrLeaf.rfind('%');
+      if (pPos != std::string::npos && pPos + 1 < arrLeaf.size())
+        arrLeaf = arrLeaf.substr(pPos + 1);
+      // Sanitize selector expressions (replacing '%', '+', spaces, etc.) so
+      // `extractLeafName` does not split on '%' inside the selector!
+      auto sanitizeSel = [](const std::string &raw) {
+        std::string s;
+        s.reserve(raw.size());
+        for (char c : raw) {
+          if (std::isalnum(static_cast<unsigned char>(c)) || c == '_')
+            s.push_back(c);
+          else if (c == '+')
+            s += "_p";
+          else if (c == '-')
+            s += "_m";
+          else
+            s.push_back('_');
+        }
+        return s;
+      };
+      std::string selStr;
+      for (const auto &sub : loop.upperBound->subscripts) {
+        if (!selStr.empty())
+          selStr += "_";
+        selStr += sanitizeSel(sub ? sub->toString() : "x");
+      }
+      // Also check if lowerBound is a matching range array with a different selector
+      // (e.g. f_cell(1)..l_cell(n_bnd_regions) vs f_cell(n_regions)..l_cell(n_regions+1)).
+      std::string lbSelStr;
+      if (loop.lowerBound && loop.lowerBound->kind == ExprKind::ArrayRead) {
+        for (const auto &sub : loop.lowerBound->subscripts) {
+          if (!lbSelStr.empty())
+            lbSelStr += "_";
+          lbSelStr += sanitizeSel(sub ? sub->toString() : "x");
+        }
+      }
+      std::string rangeTag = arrLeaf;
+      if (!selStr.empty()) {
+        if (!lbSelStr.empty() && lbSelStr != selStr)
+          rangeTag += "_" + lbSelStr + "_to_" + selStr;
+        else
+          rangeTag += "_" + selStr;
+      }
+      loop.inferredExtentKey =
+          "range:" + loop.upperBound->canonicalKey + ":" + rangeTag;
+      loop.inferredExtentName = rangeTag;
+      loop.isMeshCandidate = true;
+    } else if (loop.upperBound && loop.upperBound->kind == ExprKind::Affine &&
+               loop.upperBound->affineScale == 1 &&
+               loop.upperBound->affineBase &&
+               loop.upperBound->affineBase->kind == ExprKind::ScalarVar) {
+      loop.inferredExtentKey = loop.upperBound->affineBase->canonicalKey;
+      loop.inferredExtentName = loop.upperBound->affineBase->name;
       loop.isMeshCandidate = true;
     } else if (loop.upperBound && loop.upperBound->kind == ExprKind::Unknown) {
       addIssueUnique(loop.issues,

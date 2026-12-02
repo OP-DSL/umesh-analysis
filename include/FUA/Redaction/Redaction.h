@@ -20,6 +20,7 @@ struct AnonymizeOptions {
   bool scrubLargeIntConstants = true;
   bool scrubStringLiterals = true;
   bool stripModuleMetadata = true;
+  bool pruneUnusedRecordFields = false;
 };
 
 // Anonymize an MLIR ModuleOp in place (renaming all symbols, derived types,

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <unordered_set>
@@ -83,6 +85,66 @@ std::string inferSubsetKind(const std::string &subLeaf,
       (subLeaf == "nmx" && supLeaf == "mmx"))
     return "active_subset";
   return "subset";
+}
+
+// Extract the primary scalar extent leaf from a declared shape expression,
+// handling ScalarVar (`n_cells`), Affine (`n_cells + 1`), and Flang's
+// shape_shift span (`n_cells - (-n_bnd_cells) + 1` -> prefers `n_cells`).
+std::string extractExtentScalarLeaf(const ExprPtr &expr) {
+  if (!expr)
+    return "";
+  if (expr->kind == ExprKind::ScalarVar)
+    return extractLeafName(expr->name);
+  if (expr->kind == ExprKind::Affine && expr->affineBase)
+    return extractExtentScalarLeaf(expr->affineBase);
+  if (expr->kind == ExprKind::Binary) {
+    std::vector<std::string> leaves;
+    std::function<void(const ExprPtr &)> collect = [&](const ExprPtr &e) {
+      if (!e)
+        return;
+      if (e->kind == ExprKind::ScalarVar) {
+        std::string lf = extractLeafName(e->name);
+        if (!lf.empty())
+          leaves.push_back(lf);
+      } else if (e->kind == ExprKind::Affine) {
+        collect(e->affineBase);
+      } else if (e->kind == ExprKind::Binary) {
+        collect(e->lhs);
+        collect(e->rhs);
+      }
+    };
+    collect(expr);
+    if (leaves.empty())
+      return "";
+    // Prefer primary entity count over boundary/ghost/halo offset terms!
+    for (const auto &lf : leaves) {
+      if (lf.find("bnd") == std::string::npos &&
+          lf.find("ghost") == std::string::npos &&
+          lf.find("halo") == std::string::npos)
+        return lf;
+    }
+    return leaves.front();
+  }
+  return "";
+}
+
+// Extract base entity noun from a range-array leaf name:
+// e.g. `l_cell_grid%n_regions` -> `cell`, `l_face_...` -> `face`, `last_elem_...` -> `elem`.
+std::string extractRangeEntityStem(llvm::StringRef rangeLeaf) {
+  std::string s = rangeLeaf.lower();
+  for (const char *pfx : {"l_", "f_", "last_", "first_", "end_", "start_", "hi_", "lo_"}) {
+    if (llvm::StringRef(s).starts_with(pfx)) {
+      s = s.substr(std::strlen(pfx));
+      break;
+    }
+  }
+  auto us = s.find('_');
+  if (us != std::string::npos && us >= 3)
+    s = s.substr(0, us);
+  // Strip trailing plural 's' for uniform stem matching
+  if (s.size() > 3 && s.back() == 's')
+    s.pop_back();
+  return s;
 }
 
 // Check if a leaf extent name looks like a real mesh set size vs a small loop/config count.
@@ -269,6 +331,45 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
         subsetToParentLeaf[subLeaf] = bestSup;
         subsetKindMap[subLeaf] = inferSubsetKind(subLeaf, bestSup);
       }
+    }
+  }
+
+  // Link range-array slice subsets (e.g. `l_cell_n_regions` / `l_face_n_regions`)
+  // to their matching root mesh entity set (`n_cells` / `n_faces` / `n_nodes` / `n_edges` / `n_elems`)!
+  for (const auto &[subLeaf, ev] : extents) {
+    if (subsetToParentLeaf.count(subLeaf))
+      continue;
+    if (!llvm::StringRef(ev.canonicalKey).starts_with("range:"))
+      continue;
+    std::string stem = extractRangeEntityStem(subLeaf);
+    if (stem.size() < 3)
+      continue;
+    std::string bestParent;
+    int bestScore = 0;
+    for (const auto &[candLeaf, cev] : extents) {
+      if (candLeaf == subLeaf ||
+          llvm::StringRef(cev.canonicalKey).starts_with("range:"))
+        continue;
+      if (cev.isMaxCap || isLikelyNonMeshExtent(candLeaf))
+        continue;
+      // Match `n_<stem>s`, `n_<stem>`, `n<stem>s`, `n<stem>` (avoiding `n_bnd_cells` if `n_cells` exists)
+      bool matches = (candLeaf == "n_" + stem + "s" ||
+                      candLeaf == "n_" + stem ||
+                      candLeaf == "n" + stem + "s" ||
+                      candLeaf == "n" + stem);
+      if (!matches)
+        continue;
+      int score = 10 + cev.allocCount * 3 + cev.loopCount;
+      if (candLeaf.find("bnd") == std::string::npos)
+        score += 100;
+      if (score > bestScore) {
+        bestScore = score;
+        bestParent = candLeaf;
+      }
+    }
+    if (!bestParent.empty()) {
+      subsetToParentLeaf[subLeaf] = bestParent;
+      subsetKindMap[subLeaf] = "region_slice";
     }
   }
 
@@ -503,12 +604,102 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
       model.sets[sIt->second].datCount++;
   }
 
+  // Step 4b: Also infer Dats for wrapper-allocated derived-type components
+  // (e.g., `component:_QMgrid_modTgrid_type%sx`, `component:_QMfield_modTfield_type%density`)
+  // and globals that were allocated inside helper wrappers rather than direct `allocate(...)`.
+  {
+    struct InferredDatAgg {
+      std::string displayName;
+      mlir::Type elemType;
+      std::vector<int64_t> perEntityShape;
+      std::map<std::string, int> setVotes;
+    };
+    std::map<std::string, InferredDatAgg> inferredDats;
+
+    for (const auto &lp : model.loops) {
+      std::string lpRoot =
+          resolveRootSetSym(extractLeafName(lp.inferredExtentName));
+      bool isRegionOrCSR = false;
+      for (const auto &iss : lp.issues) {
+        if (iss.code == diag::E_VARIABLE_ARITY_CSR)
+          isRegionOrCSR = true;
+      }
+      if (lpRoot.find("region") != std::string::npos)
+        isRegionOrCSR = true;
+
+      for (const auto &acc : lp.accesses) {
+        if (acc.targetKind != "dat" || model.datByStorageId.count(acc.targetKey))
+          continue;
+        bool isCanonicalComp =
+            llvm::StringRef(acc.targetKey).starts_with("component:") ||
+            llvm::StringRef(acc.targetKey).starts_with("global:");
+        if (!isCanonicalComp)
+          continue;
+
+        auto &agg = inferredDats[acc.targetKey];
+        if (agg.displayName.empty()) {
+          agg.displayName = acc.targetName;
+          agg.elemType = acc.elementType;
+          agg.perEntityShape = acc.perEntityShape;
+        }
+        if (!acc.targetDeclaredExtents.empty()) {
+          std::string declLeaf =
+              extractExtentScalarLeaf(acc.targetDeclaredExtents.back());
+          std::string declRoot = resolveRootSetSym(declLeaf);
+          if (!declRoot.empty())
+            agg.setVotes[declRoot] += 10;
+        }
+        if (acc.indirectionDepth == 0 && !lpRoot.empty()) {
+          agg.setVotes[lpRoot] += isRegionOrCSR ? 1 : 5;
+        }
+      }
+    }
+
+    for (const auto &[key, agg] : inferredDats) {
+      if (agg.setVotes.empty())
+        continue;
+      std::string bestSet;
+      int bestScore = 0;
+      for (const auto &[setSym, score] : agg.setVotes) {
+        if (score > bestScore) {
+          bestScore = score;
+          bestSet = setSym;
+        }
+      }
+      if (bestSet.empty())
+        continue;
+
+      DiscoveredDat dat;
+      dat.symName = makeUniqueDatSym(agg.displayName);
+      dat.displayName = agg.displayName;
+      dat.storageId = key;
+      dat.setSym = bestSet;
+      dat.elementType = agg.elemType;
+      dat.elementTypeStr = typeToString(agg.elemType);
+      dat.storageKind = llvm::StringRef(key).starts_with("component:")
+                            ? "derived_component"
+                            : "module_global";
+      dat.aliasGroup = "ag_inf_" + std::to_string(model.dats.size() + 1);
+      dat.perEntityShape =
+          agg.perEntityShape.empty() ? std::vector<int64_t>{1}
+                                     : agg.perEntityShape;
+
+      size_t dIdx = model.dats.size();
+      model.dats.push_back(std::move(dat));
+      model.datByStorageId[key] = dIdx;
+      if (auto sIt = model.setBySym.find(bestSet); sIt != model.setBySym.end())
+        model.sets[sIt->second].datCount++;
+    }
+  }
+
   // Step 5: Discover Maps (fixed-arity, permutation, CSR, linked-list) from all loops!
   struct MapAgg {
     std::string storageId;
     std::string name;
     std::string fromSet;
     std::string toSet;
+    std::map<std::string, int> fromVotes;
+    std::map<std::string, int> toVotes;
     int64_t arity = -1;
     mlir::op2map::MapKind kind = mlir::op2map::MapKind::unknown;
     std::string layout = "scalar";
@@ -586,31 +777,38 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
       // Resolve target dat's set (toSet)
       std::string targetSet;
       if (auto dIt = model.datByStorageId.find(acc.targetKey);
-          dIt != model.datByStorageId.end())
+          dIt != model.datByStorageId.end()) {
         targetSet = model.dats[dIt->second].setSym;
-      else if (!acc.targetDeclaredExtents.empty() &&
-               acc.targetDeclaredExtents.back() &&
-               acc.targetDeclaredExtents.back()->kind == ExprKind::ScalarVar)
-        targetSet = resolveRootSetSym(
-            extractLeafName(acc.targetDeclaredExtents.back()->name));
+      } else if (!acc.targetDeclaredExtents.empty()) {
+        std::string declLeaf =
+            extractExtentScalarLeaf(acc.targetDeclaredExtents.back());
+        targetSet = resolveRootSetSym(declLeaf);
+      }
+
+      int voteWeight = loopHasCSR ? 1 : 5;
+      if (iterRoot.find("region") != std::string::npos)
+        voteWeight = 1;
 
       for (size_t mIdx = 0; mIdx < acc.mapChainKeys.size(); ++mIdx) {
         const std::string &mKey = acc.mapChainKeys[mIdx];
         const std::string &mName =
             mIdx < acc.mapChainNames.size() ? acc.mapChainNames[mIdx] : mKey;
         auto &ma = getOrInitMap(mKey, mName);
-        if (ma.fromSet.empty() && !iterRoot.empty())
-          ma.fromSet = iterRoot;
-        if (mIdx + 1 == acc.mapChainKeys.size() && ma.toSet.empty() &&
-            !targetSet.empty())
-          ma.toSet = targetSet;
-        if (ma.kind == mlir::op2map::MapKind::permutation &&
-            ma.toSet.empty() && !ma.fromSet.empty())
-          ma.toSet = ma.fromSet;
-        if (ma.arity <= 0 && !acc.mapCols.empty()) {
+        if (!iterRoot.empty())
+          ma.fromVotes[iterRoot] += voteWeight;
+        if (mIdx + 1 == acc.mapChainKeys.size() && !targetSet.empty())
+          ma.toVotes[targetSet] += voteWeight;
+        if (!acc.mapCols.empty()) {
           int64_t maxCol = *std::max_element(acc.mapCols.begin(), acc.mapCols.end());
-          ma.arity = maxCol + 1;
-          ma.kind = mlir::op2map::MapKind::fixed_arity;
+          if (maxCol + 1 > ma.arity &&
+              ma.kind != mlir::op2map::MapKind::csr_variable_arity &&
+              ma.kind != mlir::op2map::MapKind::linked_list) {
+            ma.arity = maxCol + 1;
+            if (ma.kind == mlir::op2map::MapKind::unknown)
+              ma.kind = mlir::op2map::MapKind::fixed_arity;
+            if (ma.arity > 1 && ma.layout == "scalar")
+              ma.layout = "arity_major";
+          }
         }
         if (loopHasCSR &&
             (llvm::StringRef(mName).lower().find("fcp") != std::string::npos ||
@@ -698,6 +896,26 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
   }
 
   for (auto &[key, ma] : mapAggs) {
+    // Resolve winning fromSet / toSet from weighted votes (preserving explicit overrides like linked-list).
+    auto pickBest = [](const std::map<std::string, int> &votes) -> std::string {
+      std::string best;
+      int bestScore = 0;
+      for (const auto &[s, sc] : votes) {
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = s;
+        }
+      }
+      return best;
+    };
+    if (ma.fromSet.empty())
+      ma.fromSet = pickBest(ma.fromVotes);
+    if (ma.toSet.empty())
+      ma.toSet = pickBest(ma.toVotes);
+    if (ma.kind == mlir::op2map::MapKind::permutation &&
+        ma.toSet.empty() && !ma.fromSet.empty())
+      ma.toSet = ma.fromSet;
+
     // Only emit maps that actually look like mesh connectivity (either backed by a known StorageObject
     // or having resolved fromSet/toSet).
     if (ma.fromSet.empty() && ma.toSet.empty())

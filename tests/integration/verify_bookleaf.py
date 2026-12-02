@@ -116,6 +116,14 @@ def main() -> int:
         "hydro_kn_scatteracceleration flagged op2_near_miss (E_DOUBLE_INDIRECTION_PERMUTATION)",
     )
 
+    calcbasis = find_loops("ale_kn_calcbasisnd")
+    assert_true(
+        any(lp["classification"] == "op2_near_miss" and any(i["code"] == "E_PERMUTATION_INDIRECT_WRITE" for i in lp["issues"])
+            and all(i["code"] != "E_INDIRECT_WRITE_CONFLICT" for i in lp["issues"])
+            for lp in calcbasis),
+        "ale_kn_calcbasisnd upgraded from non_op2 to op2_near_miss (E_PERMUTATION_INDIRECT_WRITE, no false race)",
+    )
+
     getdt = find_loops("hydro_kn_getdt")
     assert_true(
         any(lp["classification"] == "op2_near_miss" and any(i["code"] == "E_ARGMIN_ARGMAX_REDUCTION" for i in lp["issues"])

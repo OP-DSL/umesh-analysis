@@ -98,6 +98,8 @@ struct FunctionInventory {
   std::unordered_map<const void *, size_t> valueToVarIdx;
   // Map from 0-based func arg index -> index in `vars`
   std::unordered_map<int, size_t> argIdxToVarIdx;
+  // Map from local Fortran pointer SSA value (p => target) -> target SSA value
+  std::unordered_map<const void *, mlir::Value> localPtrAliases;
 
   std::vector<fir::DoLoopOp> doLoops;
   std::vector<CFGNaturalLoop> cfgLoops;
@@ -106,6 +108,7 @@ struct FunctionInventory {
 
   const DeclaredVarInfo *lookupVar(mlir::Value v) const;
   const DeclaredVarInfo *lookupDummyArg(int argIdx) const;
+  mlir::Value resolveLocalPointer(mlir::Value v, int depth = 0) const;
 };
 
 // Build inventory for a single func.func.

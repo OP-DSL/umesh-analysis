@@ -60,6 +60,26 @@ if(FUA_FILECHECK_EXECUTABLE)
       --filecheck "${FUA_FILECHECK_EXECUTABLE}"
       --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/redaction_preserves_diag.mlir"
   )
+
+  add_test(
+    NAME lit_perm_write_and_oop_ptr
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-loop-analysis
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/perm_write_and_oop_ptr.mlir"
+  )
+
+  add_test(
+    NAME lit_redaction_oop_dispatch
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-anonymize
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/redaction_oop_dispatch.mlir"
+  )
 endif()
 
 add_test(
