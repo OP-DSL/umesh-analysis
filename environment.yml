@@ -1,0 +1,26 @@
+# Non-root Conda/Mamba toolchain environment for HPC login nodes or systems
+# without a modern C++20 compiler, CMake >= 3.20, Ninja, or Python >= 3.9.
+#
+# Usage:
+#   mamba env create -f environment.yml   # or: conda env create -f environment.yml
+#   conda activate umesh-analysis
+#   ./scripts/install-llvm-flang.sh --prefix "$CONDA_PREFIX/llvm-flang"
+#   cmake -S . -B build -G Ninja -DFUA_LLVM_PREFIX="$CONDA_PREFIX/llvm-flang"
+#   cmake --build build -j
+
+name: umesh-analysis
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10
+  - cmake>=3.26
+  - ninja
+  - git
+  - curl
+  - c-compiler
+  - cxx-compiler
+  - lld
+  - zlib
+  - zstd
+  - libxml2
+  - ccache

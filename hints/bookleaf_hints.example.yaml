@@ -1,0 +1,40 @@
+# Optional domain hints for BookLeaf_F90 (note: fua-analyze works with ZERO hints;
+# providing hints further sharpens naming and halo-routine classification).
+
+sets:
+  - cells: nel, nel1, nel2
+  - nodes: nnd, nnd1, nnd2
+  - mixed_cells (dynamic): nmx, mmx
+  - components (dynamic): ncp, mcp
+  - regions: nreg
+  - materials: nmat
+
+subsets:
+  - nel <= nel2 (owned)
+  - nel1 <= nel2 (halo1)
+  - nnd <= nnd2 (owned)
+  - nnd1 <= nnd2 (halo1)
+  - nmx <= mmx (active_subset)
+  - ncp <= mcp (active_subset)
+
+permutations:
+  - ielsort1
+  - ielsort2
+  - ielsort
+
+halo_routines:
+  - typh_start_exch
+  - typh_finish_exch
+  - typh_add_quant
+  - typh_exchange
+
+io_routines:
+  - io_kn_silo
+  - io_dr_silo
+  - hydro_kn_print
+
+non_mesh_modules:
+  - timer_
+  - utils_kn_string
+  - utils_kn_sort
+  - setup_read

@@ -1,0 +1,5 @@
+BasedOnStyle: LLVM
+ColumnLimit: 100
+IndentWidth: 2
+ContinuationIndentWidth: 2
+CommentPragmas: "^ RUN:|^ CHECK:|^ CHECK-NEXT:|^ CHECK-NOT:|^ CHECK-DAG:|^ CHECK-LABEL:|^ REQUIRES:|^ XFAIL:|^ UNSUPPORTED:"

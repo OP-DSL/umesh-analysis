@@ -1,0 +1,13 @@
+.git
+.github
+build
+build-*
+third_party
+__pycache__
+*.pyc
+*.pyo
+.vscode
+.cache
+*.sif
+*.tar
+*.tar.gz

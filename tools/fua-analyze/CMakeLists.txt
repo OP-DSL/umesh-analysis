@@ -1,0 +1,31 @@
+add_llvm_executable(fua-analyze
+  fua-analyze.cpp
+)
+
+target_link_libraries(fua-analyze PRIVATE
+  FUARedaction
+  FUAReport
+  FUAConversion
+  FUAAnalysis
+  FUAOP2MapDialect
+  FIRDialect
+  FIRSupport
+  HLFIRDialect
+  MLIRArithDialect
+  MLIRBytecodeReader
+  MLIRBytecodeWriter
+  MLIRComplexDialect
+  MLIRControlFlowDialect
+  MLIRDLTIDialect
+  MLIRFuncDialect
+  MLIRIR
+  MLIRLLVMDialect
+  MLIRMathDialect
+  MLIRMemRefDialect
+  MLIROpenMPDialect
+  MLIRParser
+  MLIRPass
+  MLIRSCFDialect
+  MLIRSupport
+  MLIRUBDialect
+)

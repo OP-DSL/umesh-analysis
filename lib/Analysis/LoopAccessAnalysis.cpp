@@ -1,0 +1,2142 @@
+//===- LoopAccessAnalysis.cpp - Intraprocedural HLFIR loop & array analysis ===//
+
+#include "FUA/Analysis/LoopAccessAnalysis.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <unordered_set>
+
+namespace fua {
+
+namespace {
+
+constexpr int64_t kMaxSmallFixedArity = 16;
+
+// Merge two AccessModes conservatively (e.g. read + write -> rw; inc + inc -> inc).
+mlir::op2map::AccessMode mergeAccessModes(mlir::op2map::AccessMode a,
+                                          mlir::op2map::AccessMode b) {
+  using M = mlir::op2map::AccessMode;
+  if (a == b)
+    return a;
+  if (a == M::unknown)
+    return b;
+  if (b == M::unknown)
+    return a;
+  if ((a == M::read && b == M::inc) || (a == M::inc && b == M::read))
+    return M::inc;
+  if ((a == M::read && b == M::min) || (a == M::min && b == M::read))
+    return M::min;
+  if ((a == M::read && b == M::max) || (a == M::max && b == M::read))
+    return M::max;
+  if (a == M::argmin || b == M::argmin)
+    return M::argmin;
+  if (a == M::argmax || b == M::argmax)
+    return M::argmax;
+  if ((a == M::read && b == M::write) || (a == M::write && b == M::read))
+    return M::rw;
+  if (a == M::rw || b == M::rw)
+    return M::rw;
+  return M::rw;
+}
+
+bool isKnownPureIntrinsicOrMath(llvm::StringRef sym) {
+  if (sym.starts_with("llvm.") || sym.starts_with("_FortranAMath") ||
+      sym.starts_with("sin") || sym.starts_with("cos") ||
+      sym.starts_with("sqrt") || sym.starts_with("exp") ||
+      sym.starts_with("log") || sym.starts_with("atan") ||
+      sym.starts_with("pow") || sym.starts_with("fabs") ||
+      sym.starts_with("floor") || sym.starts_with("ceil"))
+    return true;
+  return false;
+}
+
+bool isKnownIgnorableRuntimeCall(llvm::StringRef sym) {
+  // Pure helper runtime calls (bounds/shape queries, char trims, etc.)
+  return sym.starts_with("_FortranAAdjust") ||
+         sym.starts_with("_FortranAIndex") ||
+         sym.starts_with("_FortranAScan") ||
+         sym.starts_with("_FortranAVerify") ||
+         sym.starts_with("_FortranAAllocatableSetBounds") ||
+         sym.starts_with("_FortranAIsContiguous");
+}
+
+void addIssueUnique(std::vector<DiagnosticItem> &issues,
+                    DiagnosticItem item) {
+  for (const auto &ex : issues) {
+    if (ex.code == item.code && ex.detail == item.detail)
+      return;
+  }
+  issues.push_back(std::move(item));
+}
+
+bool isReadBeforeWriteInRegion(mlir::Value slot, mlir::Region &region,
+                               mlir::Operation *&firstReadOp,
+                               mlir::Operation *&firstWriteOp) {
+  firstReadOp = nullptr;
+  firstWriteOp = nullptr;
+  bool seenWrite = false;
+  bool readBeforeWrite = false;
+  region.walk([&](mlir::Operation *op) {
+    if (auto ld = llvm::dyn_cast<fir::LoadOp>(op)) {
+      if (ld.getMemref() == slot) {
+        if (!firstReadOp)
+          firstReadOp = op;
+        if (!seenWrite)
+          readBeforeWrite = true;
+      }
+    } else if (auto st = llvm::dyn_cast<fir::StoreOp>(op)) {
+      if (st.getMemref() == slot) {
+        if (!firstWriteOp)
+          firstWriteOp = op;
+        seenWrite = true;
+      }
+    } else if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(op)) {
+      if (asgn.getLhs() == slot) {
+        if (!firstWriteOp)
+          firstWriteOp = op;
+        seenWrite = true;
+      }
+    }
+  });
+  return readBeforeWrite && (firstWriteOp != nullptr);
+}
+
+// Local symbolic evaluation context for analyzing a loop nest.
+class LoopBodyAnalyzer {
+public:
+  LoopBodyAnalyzer(const FunctionInventory &inv,
+                   const LoopAnalysisOptions &opts, AnalyzedLoop &result,
+                   int primaryLoopId)
+      : inv_(inv), opts_(opts), result_(result), primaryLoopId_(primaryLoopId) {}
+
+  void bindIV(mlir::Value ssaVal, ExprPtr ivExpr) {
+    if (ssaVal)
+      ssaEnv_[ssaVal.getAsOpaquePointer()] = ivExpr;
+  }
+
+  void bindSlot(mlir::Value slotVal, ExprPtr expr) {
+    if (slotVal)
+      slotEnv_[slotVal.getAsOpaquePointer()] = expr;
+  }
+
+  void markIVSlot(mlir::Value slotVal, int loopId) {
+    if (slotVal)
+      ivSlots_[slotVal.getAsOpaquePointer()] = loopId;
+  }
+
+  // Evaluate an SSA integer/index expression into a SymbolicExpr.
+  ExprPtr evalVal(mlir::Value v, int depth = 0) {
+    if (!v || depth > 24)
+      return SymbolicExpr::makeUnknown("eval_depth");
+    if (auto it = ssaEnv_.find(v.getAsOpaquePointer()); it != ssaEnv_.end())
+      return it->second;
+    if (auto c = tryEvalConstInt(v))
+      return SymbolicExpr::makeConst(*c);
+
+    mlir::Operation *def = v.getDefiningOp();
+    if (!def) {
+      if (const auto *var = inv_.lookupVar(v)) {
+        auto mapped = remapScalar(var->canonicalKey, var->shortName);
+        return mapped;
+      }
+      return SymbolicExpr::makeUnknown("block_arg");
+    }
+
+    if (auto conv = llvm::dyn_cast<fir::ConvertOp>(def))
+      return evalVal(conv.getValue(), depth + 1);
+    if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
+      return evalVal(nr.getVal(), depth + 1);
+    if (auto ext = llvm::dyn_cast<mlir::arith::ExtSIOp>(def))
+      return evalVal(ext.getIn(), depth + 1);
+    if (auto trunc = llvm::dyn_cast<mlir::arith::TruncIOp>(def))
+      return evalVal(trunc.getIn(), depth + 1);
+    if (auto ic = llvm::dyn_cast<mlir::arith::IndexCastOp>(def))
+      return evalVal(ic.getIn(), depth + 1);
+
+    // Flang shape non-negative clamp select
+    if (auto sel = llvm::dyn_cast<mlir::arith::SelectOp>(def)) {
+      if (auto cmp = sel.getCondition().getDefiningOp<mlir::arith::CmpIOp>()) {
+        if (cmp.getPredicate() == mlir::arith::CmpIPredicate::sgt &&
+            sel.getTrueValue() == cmp.getLhs()) {
+          auto rhsC = tryEvalConstInt(cmp.getRhs());
+          auto falseC = tryEvalConstInt(sel.getFalseValue());
+          if (rhsC && *rhsC == 0 && falseC && *falseC == 0)
+            return evalVal(cmp.getLhs(), depth + 1);
+        }
+      }
+    }
+
+    if (auto add = llvm::dyn_cast<mlir::arith::AddIOp>(def))
+      return SymbolicExpr::add(evalVal(add.getLhs(), depth + 1),
+                               evalVal(add.getRhs(), depth + 1));
+    if (auto sub = llvm::dyn_cast<mlir::arith::SubIOp>(def))
+      return SymbolicExpr::sub(evalVal(sub.getLhs(), depth + 1),
+                               evalVal(sub.getRhs(), depth + 1));
+    if (auto mul = llvm::dyn_cast<mlir::arith::MulIOp>(def))
+      return SymbolicExpr::mul(evalVal(mul.getLhs(), depth + 1),
+                               evalVal(mul.getRhs(), depth + 1));
+    if (auto div = llvm::dyn_cast<mlir::arith::DivSIOp>(def))
+      return SymbolicExpr::makeBinary(BinaryOp::Div,
+                                      evalVal(div.getLhs(), depth + 1),
+                                      evalVal(div.getRhs(), depth + 1));
+    if (auto rem = llvm::dyn_cast<mlir::arith::RemSIOp>(def))
+      return SymbolicExpr::makeBinary(BinaryOp::Mod,
+                                      evalVal(rem.getLhs(), depth + 1),
+                                      evalVal(rem.getRhs(), depth + 1));
+    if (auto absOp = llvm::dyn_cast<mlir::math::AbsIOp>(def))
+      return SymbolicExpr::makeBinary(BinaryOp::Abs,
+                                      evalVal(absOp.getOperand(), depth + 1));
+    if (auto minOp = llvm::dyn_cast<mlir::arith::MinSIOp>(def))
+      return SymbolicExpr::makeBinary(BinaryOp::Min,
+                                      evalVal(minOp.getLhs(), depth + 1),
+                                      evalVal(minOp.getRhs(), depth + 1));
+    if (auto maxOp = llvm::dyn_cast<mlir::arith::MaxSIOp>(def))
+      return SymbolicExpr::makeBinary(BinaryOp::Max,
+                                      evalVal(maxOp.getLhs(), depth + 1),
+                                      evalVal(maxOp.getRhs(), depth + 1));
+
+    if (auto ld = llvm::dyn_cast<fir::LoadOp>(def)) {
+      mlir::Value addr = ld.getMemref();
+      // Check local scalar slot environment first!
+      if (auto it = slotEnv_.find(addr.getAsOpaquePointer());
+          it != slotEnv_.end())
+        return it->second;
+      // Check array element read via hlfir.designate!
+      if (auto des = addr.getDefiningOp<hlfir::DesignateOp>()) {
+        if (!des.getIndices().empty()) {
+          auto baseInfo = resolveDesignateBase(des);
+          if (baseInfo.has_value()) {
+            std::vector<ExprPtr> subs = evalDesignateSubscripts(des, depth + 1);
+            return SymbolicExpr::makeArrayRead(baseInfo->key, baseInfo->name,
+                                               std::move(subs));
+          }
+        }
+        // Derived-type component scalar load (e.g. sizes%nel)
+        return evalExtentExpr(v, inv_, depth + 1);
+      }
+      if (const auto *var = inv_.lookupVar(addr))
+        return remapScalar(var->canonicalKey, var->shortName);
+      return evalExtentExpr(v, inv_, depth + 1);
+    }
+
+    return SymbolicExpr::makeUnknown(def->getName().getStringRef().str());
+  }
+
+  void analyzeDoLoopRegion(fir::DoLoopOp doLoop, int loopId,
+                           bool isPrimaryLoop) {
+    mlir::Block &body = doLoop.getRegion().front();
+
+    // Register loop IV SSA value + iter_args + Flang stack-slot store.
+    ExprPtr ivExpr;
+    auto lbC = tryEvalConstInt(doLoop.getLowerBound());
+    auto ubC = tryEvalConstInt(doLoop.getUpperBound());
+    bool isFixedSmall =
+        !isPrimaryLoop && lbC && ubC && (*ubC >= *lbC) &&
+        ((*ubC - *lbC + 1) <= kMaxSmallFixedArity);
+
+    std::string ivName = isPrimaryLoop ? "iv" : ("k" + std::to_string(loopId));
+    mlir::Value ivSlot = nullptr;
+
+    // Look at the first ops in the body for Flang's `fir.store %iterArg to %ivSlot`.
+    mlir::Value iterArg =
+        doLoop.getRegionIterArgs().empty() ? mlir::Value()
+                                           : doLoop.getRegionIterArgs().front();
+    for (mlir::Operation &op : body) {
+      if (auto st = llvm::dyn_cast<fir::StoreOp>(&op)) {
+        if (st.getValue() == iterArg || st.getValue() == doLoop.getInductionVar()) {
+          ivSlot = st.getMemref();
+          if (const auto *var = inv_.lookupVar(ivSlot))
+            ivName = var->shortName;
+          break;
+        }
+      }
+      // Only check top of block before control flow
+      if (op.getNumRegions() > 0)
+        break;
+    }
+
+    ivExpr = SymbolicExpr::makeLoopIV(loopId, ivName, isFixedSmall,
+                                      lbC.value_or(1), ubC.value_or(-1));
+    bindIV(doLoop.getInductionVar(), ivExpr);
+    if (iterArg)
+      bindIV(iterArg, ivExpr);
+    if (ivSlot) {
+      bindSlot(ivSlot, ivExpr);
+      markIVSlot(ivSlot, loopId);
+    }
+
+    // Pre-scan local scalar slots in primary loop to identify loop-carried scalars vs reductions.
+    if (isPrimaryLoop)
+      detectLoopCarriedScalars(doLoop.getRegion());
+
+    // Walk operations in body.
+    analyzeBlockOps(body, loopId);
+  }
+
+  void analyzeBlockOps(mlir::Block &block, int currentLoopId) {
+    for (mlir::Operation &op : block) {
+      if (!op.isRegistered()) {
+        addIssueUnique(result_.issues,
+                       {diag::E_UNSUPPORTED_HLFIR_OP,
+                        DiagnosticSeverity::Warning,
+                        "Unregistered op: " + op.getName().getStringRef().str(),
+                        op.getName().getStringRef().str()});
+        continue;
+      }
+
+      // Nested fir.do_loop
+      if (auto nestedLoop = llvm::dyn_cast<fir::DoLoopOp>(&op)) {
+        handleNestedDoLoop(nestedLoop, currentLoopId);
+        continue;
+      }
+
+      // fir.if (check for guarded reductions / argmin / argmax / early cycle)
+      if (auto ifOp = llvm::dyn_cast<fir::IfOp>(&op)) {
+        handleIfOp(ifOp, currentLoopId);
+        continue;
+      }
+
+      // Local scalar writes: update scalar forwarding env
+      if (auto st = llvm::dyn_cast<fir::StoreOp>(&op)) {
+        handleScalarOrArrayWrite(st.getMemref(), st.getValue(), &op);
+        continue;
+      }
+      if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(&op)) {
+        handleAssignOp(asgn);
+        continue;
+      }
+
+      // Array element reads via fir.load of hlfir.designate
+      if (auto ld = llvm::dyn_cast<fir::LoadOp>(&op)) {
+        if (auto des = ld.getMemref().getDefiningOp<hlfir::DesignateOp>()) {
+          if (!des.getIndices().empty()) {
+            recordDesignateAccess(des, mlir::op2map::AccessMode::read, &op);
+          }
+        }
+        continue;
+      }
+
+      // Whole-array operations inside the loop (e.g. cnfx(1:4, iel) = ..., hlfir.elemental, hlfir.minval)
+      if (auto elem = llvm::dyn_cast<hlfir::ElementalOp>(&op)) {
+        analyzeBlockOps(*elem.getBody(), currentLoopId);
+        continue;
+      }
+
+      // Calls inside loop body
+      if (auto call = llvm::dyn_cast<fir::CallOp>(&op)) {
+        handleCallInsideLoop(
+            &op,
+            call.getCalleeAttr()
+                ? call.getCalleeAttr().getRootReference().str()
+                : "",
+            !call.getCalleeAttr(),
+            llvm::SmallVector<mlir::Value>(call.getArgs().begin(),
+                                           call.getArgs().end()));
+        continue;
+      }
+      if (auto fcall = llvm::dyn_cast<mlir::func::CallOp>(&op)) {
+        handleCallInsideLoop(
+            &op, fcall.getCallee().str(), false,
+            llvm::SmallVector<mlir::Value>(fcall.getOperands().begin(),
+                                           fcall.getOperands().end()));
+        continue;
+      }
+
+      // Early return inside loop
+      if (llvm::isa<mlir::func::ReturnOp>(&op)) {
+        addIssueUnique(result_.issues,
+                       {diag::E_EARLY_EXIT_OR_RETURN, DiagnosticSeverity::Error,
+                        "Early return inside loop body", "func.return"});
+        continue;
+      }
+
+      // Non-temporary heap allocation inside loop
+      if (auto alloc = llvm::dyn_cast<fir::AllocMemOp>(&op)) {
+        auto uniq = alloc.getUniqName();
+        if (!uniq || !uniq->starts_with(".tmp")) {
+          addIssueUnique(result_.issues,
+                         {diag::E_DYNAMIC_ALLOC_IN_LOOP,
+                          DiagnosticSeverity::Error,
+                          "Dynamic allocation inside loop", "fir.allocmem"});
+        }
+        continue;
+      }
+    }
+  }
+
+  // Called for standalone whole-array ops outside explicit DO loops.
+  void analyzeWholeArrayOp(mlir::Operation *op) {
+    if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(op)) {
+      // LHS array write
+      recordWholeArrayTarget(asgn.getLhs(), mlir::op2map::AccessMode::write, op);
+      // Inspect RHS for array reads / elemental / vector subscripts
+      inspectWholeArrayRHS(asgn.getRhs(), op);
+    } else if (auto elem = llvm::dyn_cast<hlfir::ElementalOp>(op)) {
+      analyzeBlockOps(*elem.getBody(), primaryLoopId_);
+    } else if (llvm::isa<hlfir::SumOp, hlfir::MinvalOp, hlfir::MaxvalOp,
+                         hlfir::CountOp, hlfir::AnyOp, hlfir::AllOp,
+                         hlfir::ProductOp>(op)) {
+      if (op->getNumOperands() > 0)
+        recordWholeArrayTarget(op->getOperand(0), mlir::op2map::AccessMode::read,
+                               op);
+      // Record scalar global reduction output
+      AnalyzedAccess red;
+      red.targetKey = "reduction_result:" + op->getName().getStringRef().str();
+      red.targetName = op->getName().getStringRef().str();
+      red.targetKind = "global";
+      red.mode = llvm::isa<hlfir::MinvalOp>(op)
+                     ? mlir::op2map::AccessMode::min
+                 : llvm::isa<hlfir::MaxvalOp>(op)
+                     ? mlir::op2map::AccessMode::max
+                     : mlir::op2map::AccessMode::inc;
+      mergeOrInsertAccess(std::move(red));
+    } else if (auto whereOp = llvm::dyn_cast<hlfir::WhereOp>(op)) {
+      for (mlir::Region &reg : whereOp->getRegions()) {
+        for (mlir::Block &blk : reg)
+          analyzeBlockOps(blk, primaryLoopId_);
+      }
+    }
+  }
+
+private:
+  struct BaseArrayRef {
+    std::string key;
+    std::string name;
+    int dummyArgIdx = -1;
+    bool isGlobal = false;
+    bool isLocalArray = false;
+    ArrayTypeInfo typeInfo;
+    std::vector<ExprPtr> declaredExtents;
+  };
+
+  ExprPtr remapScalar(const std::string &key, const std::string &name) const {
+    if (auto it = opts_.scalarBindings.find(key);
+        it != opts_.scalarBindings.end())
+      return it->second;
+    std::string outKey = key;
+    std::string outName = name;
+    if (auto it = opts_.varKeyRemap.find(key); it != opts_.varKeyRemap.end())
+      outKey = it->second;
+    if (auto it = opts_.varNameRemap.find(key); it != opts_.varNameRemap.end())
+      outName = it->second;
+    return SymbolicExpr::makeScalar(outKey, outName);
+  }
+
+  std::optional<BaseArrayRef> resolveArrayValue(mlir::Value val) const {
+    mlir::Value cur = unwrapHLFIRValue(val);
+    // Unwrap nested slice hlfir.designate (e.g. inside hlfir.elemental indexing `elarray(:, iel)`).
+    if (auto des = cur.getDefiningOp<hlfir::DesignateOp>()) {
+      if (!des.getIndices().empty() && !des.getComponent().has_value())
+        return resolveArrayValue(des.getMemref());
+    }
+    // Check component designation of array component: e.g. hydro%kappareg
+    if (auto des = cur.getDefiningOp<hlfir::DesignateOp>()) {
+      if (des.getComponent().has_value() && des.getIndices().empty()) {
+        std::vector<std::string> path;
+        mlir::Value root = cur;
+        while (auto d = root.getDefiningOp<hlfir::DesignateOp>()) {
+          if (d.getComponent().has_value())
+            path.push_back(d.getComponent()->str());
+          root = unwrapHLFIRValue(d.getMemref());
+        }
+        std::reverse(path.begin(), path.end());
+        BaseArrayRef ref;
+        ref.typeInfo = inspectFortranType(des.getType());
+        if (const auto *baseVar = inv_.lookupVar(root)) {
+          ref.key = baseVar->canonicalKey;
+          ref.name = baseVar->shortName;
+          ref.dummyArgIdx = baseVar->dummyArgIdx;
+          ref.isGlobal = baseVar->isGlobal;
+        }
+        for (const auto &f : path) {
+          if (!ref.key.empty())
+            ref.key += "%";
+          ref.key += f;
+          if (!ref.name.empty())
+            ref.name += "%";
+          ref.name += f;
+        }
+        if (auto it = opts_.varKeyRemap.find(ref.key);
+            it != opts_.varKeyRemap.end())
+          ref.key = it->second;
+        if (auto it = opts_.varNameRemap.find(ref.key);
+            it != opts_.varNameRemap.end())
+          ref.name = it->second;
+        return ref;
+      }
+    }
+
+    const DeclaredVarInfo *var = inv_.lookupVar(val);
+    if (!var)
+      var = inv_.lookupVar(cur);
+    if (!var)
+      return std::nullopt;
+    if (!var->typeInfo.isArray)
+      return std::nullopt;
+
+    BaseArrayRef ref;
+    ref.key = var->canonicalKey;
+    ref.name = var->shortName;
+    ref.dummyArgIdx = var->dummyArgIdx;
+    ref.isGlobal = var->isGlobal;
+    ref.isLocalArray = (!var->isGlobal && var->dummyArgIdx < 0);
+    ref.typeInfo = var->typeInfo;
+    ref.declaredExtents = var->declaredExtents;
+
+    if (auto it = opts_.varKeyRemap.find(ref.key);
+        it != opts_.varKeyRemap.end())
+      ref.key = it->second;
+    if (auto it = opts_.varNameRemap.find(var->canonicalKey);
+        it != opts_.varNameRemap.end())
+      ref.name = it->second;
+    return ref;
+  }
+
+  std::optional<BaseArrayRef> resolveDesignateBase(hlfir::DesignateOp des) const {
+    return resolveArrayValue(des.getMemref());
+  }
+
+  std::vector<ExprPtr> evalDesignateSubscripts(hlfir::DesignateOp des,
+                                               int depth = 0) {
+    // If designating an element of a parent slice designate (e.g. inside hlfir.elemental
+    // operating on `elarray(:, imxel(imx))`), substitute element indices into parent's triplet slots!
+    if (auto parentDes =
+            unwrapHLFIRValue(des.getMemref()).getDefiningOp<hlfir::DesignateOp>()) {
+      if (!parentDes.getIndices().empty() && !parentDes.getComponent().has_value()) {
+        std::vector<ExprPtr> parentSubs =
+            evalDesignateSubscripts(parentDes, depth + 1);
+        auto innerSubs = [&]() {
+          std::vector<ExprPtr> v;
+          for (mlir::Value idx : des.getIndices())
+            v.push_back(evalVal(idx, depth + 1));
+          return v;
+        }();
+        size_t innerPos = 0;
+        auto parentTriplets = parentDes.getIsTriplet();
+        for (size_t d = 0; d < parentSubs.size() && d < parentTriplets.size();
+             ++d) {
+          if (parentTriplets[d] && innerPos < innerSubs.size()) {
+            parentSubs[d] = innerSubs[innerPos++];
+          }
+        }
+        return parentSubs;
+      }
+    }
+    std::vector<ExprPtr> subs;
+    auto isTriplet = des.getIsTriplet();
+    auto indices = des.getIndices();
+    size_t idxPos = 0;
+    for (size_t dim = 0; dim < isTriplet.size(); ++dim) {
+      if (isTriplet[dim]) {
+        // Triplet consumes 3 operands (lb, ub, step).
+        ExprPtr lb = idxPos < indices.size() ? evalVal(indices[idxPos], depth + 1)
+                                             : SymbolicExpr::makeConst(1);
+        ExprPtr ub = idxPos + 1 < indices.size()
+                         ? evalVal(indices[idxPos + 1], depth + 1)
+                         : SymbolicExpr::makeUnknown("slice_ub");
+        idxPos += 3;
+        bool smallFixed =
+            lb && ub && lb->kind == ExprKind::ConstInt &&
+            ub->kind == ExprKind::ConstInt &&
+            (ub->constVal - lb->constVal + 1) <= kMaxSmallFixedArity;
+        subs.push_back(SymbolicExpr::makeLoopIV(
+            -100 - static_cast<int>(dim), ":", smallFixed,
+            lb && lb->kind == ExprKind::ConstInt ? lb->constVal : 1,
+            ub && ub->kind == ExprKind::ConstInt ? ub->constVal : -1));
+      } else {
+        if (idxPos < indices.size())
+          subs.push_back(evalVal(indices[idxPos++], depth + 1));
+      }
+    }
+    return subs;
+  }
+
+  void detectLoopCarriedScalars(mlir::Region &loopRegion) {
+    // Collect all local scalar slots touched inside this loop.
+    std::unordered_set<const void *> writtenSlots;
+    std::unordered_set<const void *> readBeforeWriteSlots;
+    loopRegion.walk([&](mlir::Operation *op) {
+      if (auto st = llvm::dyn_cast<fir::StoreOp>(op)) {
+        mlir::Value m = st.getMemref();
+        if (!ivSlots_.count(m.getAsOpaquePointer()) &&
+            !m.getDefiningOp<hlfir::DesignateOp>())
+          writtenSlots.insert(m.getAsOpaquePointer());
+      } else if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(op)) {
+        mlir::Value lhs = asgn.getLhs();
+        if (!ivSlots_.count(lhs.getAsOpaquePointer()) &&
+            !lhs.getDefiningOp<hlfir::DesignateOp>() &&
+            !inspectFortranType(lhs.getType()).isArray)
+          writtenSlots.insert(lhs.getAsOpaquePointer());
+      }
+    });
+
+    for (const void *ptr : writtenSlots) {
+      mlir::Value slot = mlir::Value::getFromOpaquePointer(ptr);
+      mlir::Operation *firstR = nullptr;
+      mlir::Operation *firstW = nullptr;
+      if (isReadBeforeWriteInRegion(slot, loopRegion, firstR, firstW)) {
+        loopCarriedSlots_.insert(ptr);
+      }
+    }
+  }
+
+  void handleNestedDoLoop(fir::DoLoopOp nestedLoop, int parentLoopId) {
+    int nestedId = ++nextNestedLoopId_;
+    ExprPtr lbExpr = evalVal(nestedLoop.getLowerBound());
+    ExprPtr ubExpr = evalVal(nestedLoop.getUpperBound());
+    auto lbC = tryEvalConstInt(nestedLoop.getLowerBound());
+    auto ubC = tryEvalConstInt(nestedLoop.getUpperBound());
+
+    bool isFixedSmall = lbC && ubC && (*ubC >= *lbC) &&
+                        ((*ubC - *lbC + 1) <= kMaxSmallFixedArity);
+
+    // Check if nested loop bound depends on an ArrayRead indexed by outer loop -> CSR variable arity!
+    bool boundIsArrayRead =
+        (ubExpr && ubExpr->indirectionDepth() >= 1 &&
+         ubExpr->dependsOnLoopIV(primaryLoopId_)) ||
+        (lbExpr && lbExpr->indirectionDepth() >= 1 &&
+         lbExpr->dependsOnLoopIV(primaryLoopId_));
+
+    if (boundIsArrayRead) {
+      std::string detail = "Variable-arity inner loop bound: " +
+                           (lbExpr ? lbExpr->toString() : "?") + ".." +
+                           (ubExpr ? ubExpr->toString() : "?");
+      addIssueUnique(result_.issues,
+                     {diag::E_VARIABLE_ARITY_CSR, DiagnosticSeverity::Error,
+                      detail, "fir.do_loop"});
+      // Record reads of the CSR count/offset arrays!
+      if (ubExpr)
+        recordImplicitArrayReadsFromExpr(ubExpr, nestedLoop);
+      if (lbExpr)
+        recordImplicitArrayReadsFromExpr(lbExpr, nestedLoop);
+    } else if (!isFixedSmall) {
+      // Non-constant inner loop bound (could be 2D structured nest or dynamic bound)
+      std::string detail = "Non-constant inner loop bound: " +
+                           (lbExpr ? lbExpr->toString() : "?") + ".." +
+                           (ubExpr ? ubExpr->toString() : "?");
+      addIssueUnique(result_.issues,
+                     {diag::E_UNDERDEFINED_LOOP_BOUND,
+                      DiagnosticSeverity::Warning, detail, "fir.do_loop"});
+    }
+
+    auto savedSlotEnv = slotEnv_;
+    analyzeDoLoopRegion(nestedLoop, nestedId, /*isPrimaryLoop=*/false);
+    // Keep any loop-carried updates invalidated cleanly after nested loop.
+    slotEnv_ = savedSlotEnv;
+  }
+
+  void recordImplicitArrayReadsFromExpr(const ExprPtr &expr,
+                                        mlir::Operation *anchor) {
+    if (!expr)
+      return;
+    std::vector<SymbolicExpr::ArrayReadRef> chain;
+    expr->collectArrayReadChain(chain);
+    for (const auto &r : chain) {
+      AnalyzedAccess acc;
+      acc.targetKey = r.arrayKey;
+      acc.targetName = r.arrayName;
+      acc.targetKind = "dat";
+      acc.mode = mlir::op2map::AccessMode::read;
+      acc.indirectionDepth =
+          r.node ? std::max(0, r.node->indirectionDepth() - 1) : 0;
+      mergeOrInsertAccess(std::move(acc));
+    }
+  }
+
+  void handleIfOp(fir::IfOp ifOp, int currentLoopId) {
+    // Check for MIN/MAX / ARGMIN/ARGMAX conditional reduction pattern!
+    // Pattern: IF (cand < best) THEN best = cand [; best_idx = iv] END IF
+    if (auto cmpF = ifOp.getCondition().getDefiningOp<mlir::arith::CmpFOp>()) {
+      checkConditionalMinMax(ifOp, cmpF.getLhs(), cmpF.getRhs(),
+                             cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::OLT ||
+                                 cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::OLE ||
+                                 cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::ULT ||
+                                 cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::ULE,
+                             cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::OGT ||
+                                 cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::OGE ||
+                                 cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::UGT ||
+                                 cmpF.getPredicate() ==
+                                     mlir::arith::CmpFPredicate::UGE);
+    } else if (auto cmpI =
+                   ifOp.getCondition().getDefiningOp<mlir::arith::CmpIOp>()) {
+      checkConditionalMinMax(ifOp, cmpI.getLhs(), cmpI.getRhs(),
+                             cmpI.getPredicate() ==
+                                     mlir::arith::CmpIPredicate::slt ||
+                                 cmpI.getPredicate() ==
+                                     mlir::arith::CmpIPredicate::sle,
+                             cmpI.getPredicate() ==
+                                     mlir::arith::CmpIPredicate::sgt ||
+                                 cmpI.getPredicate() ==
+                                     mlir::arith::CmpIPredicate::sge);
+    }
+
+    auto savedEnv = slotEnv_;
+    if (!ifOp.getThenRegion().empty())
+      analyzeBlockOps(ifOp.getThenRegion().front(), currentLoopId);
+    auto thenEnv = slotEnv_;
+    slotEnv_ = savedEnv;
+    if (!ifOp.getElseRegion().empty())
+      analyzeBlockOps(ifOp.getElseRegion().front(), currentLoopId);
+
+    // Conservative join of local scalar slots modified inside branches:
+    // keep slots untouched by both branches, drop conflicting writes.
+    for (auto it = savedEnv.begin(); it != savedEnv.end(); ++it) {
+      auto tIt = thenEnv.find(it->first);
+      auto eIt = slotEnv_.find(it->first);
+      if (tIt != thenEnv.end() && eIt != slotEnv_.end() && tIt->second &&
+          eIt->second && tIt->second->equals(*eIt->second)) {
+        slotEnv_[it->first] = tIt->second;
+      } else if (tIt != thenEnv.end() && !ifOp.getElseRegion().empty()) {
+        slotEnv_.erase(it->first);
+      } else if (tIt != thenEnv.end() && ifOp.getElseRegion().empty() &&
+                 tIt->second != it->second) {
+        slotEnv_.erase(it->first);
+      }
+    }
+  }
+
+  void checkConditionalMinMax(fir::IfOp ifOp, mlir::Value lhs, mlir::Value rhs,
+                              bool isLess, bool isGreater) {
+    if (!isLess && !isGreater)
+      return;
+    if (ifOp.getThenRegion().empty())
+      return;
+
+    // Look for scalar or array slot updated inside `then` region AND optional index capture `ii = iel`!
+    mlir::Value updatedValSlot = nullptr;
+    hlfir::DesignateOp updatedArrayDes = nullptr;
+    bool updatesIndexWithIV = false;
+    bool rhsMatchesBest = false;
+    bool lhsMatchesBest = false;
+
+    auto extractMemref = [](mlir::Value v) -> mlir::Value {
+      if (auto ld = v.getDefiningOp<fir::LoadOp>())
+        return ld.getMemref();
+      return nullptr;
+    };
+    mlir::Value lhsMem = extractMemref(lhs);
+    mlir::Value rhsMem = extractMemref(rhs);
+
+    for (mlir::Operation &op : ifOp.getThenRegion().front()) {
+      mlir::Value target = nullptr;
+      mlir::Value assigned = nullptr;
+      if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(&op)) {
+        target = asgn.getLhs();
+        assigned = asgn.getRhs();
+      } else if (auto st = llvm::dyn_cast<fir::StoreOp>(&op)) {
+        target = st.getMemref();
+        assigned = st.getValue();
+      }
+      if (!target)
+        continue;
+
+      // Check if assigning loop IV (or -IV) to an index scalar -> ARGMIN/ARGMAX!
+      ExprPtr assignedExpr = evalVal(assigned);
+      if (assignedExpr && assignedExpr->dependsOnLoopIV(primaryLoopId_) &&
+          assignedExpr->indirectionDepth() == 0 &&
+          !target.getDefiningOp<hlfir::DesignateOp>()) {
+        updatesIndexWithIV = true;
+        handledReductionSlots_.insert(target.getAsOpaquePointer());
+      }
+
+      if (auto des = target.getDefiningOp<hlfir::DesignateOp>()) {
+        // Guarded array element MIN/MAX (e.g., flag_pmn(iflag) = MIN(flag_pmn(iflag), p))
+        if (lhsMem && lhsMem.getDefiningOp<hlfir::DesignateOp>()) {
+          if (sameDesignate(des, lhsMem.getDefiningOp<hlfir::DesignateOp>())) {
+            updatedArrayDes = des;
+            lhsMatchesBest = true;
+          }
+        }
+        if (rhsMem && rhsMem.getDefiningOp<hlfir::DesignateOp>()) {
+          if (sameDesignate(des, rhsMem.getDefiningOp<hlfir::DesignateOp>())) {
+            updatedArrayDes = des;
+            rhsMatchesBest = true;
+          }
+        }
+      } else {
+        if (target == rhsMem) {
+          updatedValSlot = target;
+          rhsMatchesBest = true;
+        } else if (target == lhsMem) {
+          updatedValSlot = target;
+          lhsMatchesBest = true;
+        }
+      }
+    }
+
+    // Also handle `IF (arr(iel) < arr(ii)) ii = iel` (pure ARGMIN/ARGMAX without separate scalar best!)
+    if (!updatedValSlot && !updatedArrayDes && updatesIndexWithIV &&
+        lhsMem && rhsMem &&
+        lhsMem.getDefiningOp<hlfir::DesignateOp>() &&
+        rhsMem.getDefiningOp<hlfir::DesignateOp>()) {
+      mlir::op2map::AccessMode mode = isLess ? mlir::op2map::AccessMode::argmin
+                                             : mlir::op2map::AccessMode::argmax;
+      AnalyzedAccess acc;
+      acc.targetKey = "scalar_arg_reduction";
+      acc.targetName = isLess ? "argmin_idx" : "argmax_idx";
+      acc.targetKind = "global";
+      acc.mode = mode;
+      mergeOrInsertAccess(std::move(acc));
+      addIssueUnique(result_.issues,
+                     {diag::E_ARGMIN_ARGMAX_REDUCTION,
+                      DiagnosticSeverity::Warning,
+                      "Loop performs ARGMIN/ARGMAX index capture (not pure OP2 MIN/MAX)",
+                      "fir.if"});
+      return;
+    }
+
+    if (updatedValSlot || updatedArrayDes) {
+      // Determine min vs max:
+      // If `cand < best` (isLess && rhsMatchesBest) or `best > cand` (isGreater && lhsMatchesBest) -> MIN
+      // If `cand > best` (isGreater && rhsMatchesBest) or `best < cand` (isLess && lhsMatchesBest) -> MAX
+      bool isMin = (isLess && rhsMatchesBest) || (isGreater && lhsMatchesBest);
+      mlir::op2map::AccessMode mode;
+      if (updatesIndexWithIV) {
+        mode = isMin ? mlir::op2map::AccessMode::argmin
+                     : mlir::op2map::AccessMode::argmax;
+        addIssueUnique(result_.issues,
+                       {diag::E_ARGMIN_ARGMAX_REDUCTION,
+                        DiagnosticSeverity::Warning,
+                        "Loop performs MIN/MAX with ARGMIN/ARGMAX index capture",
+                        "fir.if"});
+      } else {
+        mode = isMin ? mlir::op2map::AccessMode::min
+                     : mlir::op2map::AccessMode::max;
+      }
+
+      if (updatedValSlot) {
+        handledReductionSlots_.insert(updatedValSlot.getAsOpaquePointer());
+        AnalyzedAccess acc;
+        if (const auto *var = inv_.lookupVar(updatedValSlot)) {
+          acc.targetKey = var->canonicalKey;
+          acc.targetName = var->shortName;
+          acc.dummyArgIdx = var->dummyArgIdx;
+          acc.elementType = var->typeInfo.elementType;
+        } else {
+          acc.targetKey = "scalar_reduction";
+          acc.targetName = isMin ? "min_val" : "max_val";
+        }
+        acc.targetKind = "global";
+        acc.mode = mode;
+        mergeOrInsertAccess(std::move(acc));
+      }
+      if (updatedArrayDes) {
+        guardedArrayMinMax_[updatedArrayDes.getOperation()] = mode;
+      }
+    }
+  }
+
+  bool sameDesignate(hlfir::DesignateOp a, hlfir::DesignateOp b) {
+    if (!a || !b)
+      return false;
+    auto baseA = resolveDesignateBase(a);
+    auto baseB = resolveDesignateBase(b);
+    if (!baseA || !baseB || baseA->key != baseB->key)
+      return false;
+    auto subsA = evalDesignateSubscripts(a);
+    auto subsB = evalDesignateSubscripts(b);
+    if (subsA.size() != subsB.size())
+      return false;
+    for (size_t i = 0; i < subsA.size(); ++i) {
+      if (!subsA[i] || !subsB[i] || !subsA[i]->equals(*subsB[i]))
+        return false;
+    }
+    return true;
+  }
+
+  void handleAssignOp(hlfir::AssignOp asgn) {
+    mlir::Value lhs = asgn.getLhs();
+    mlir::Value rhs = asgn.getRhs();
+    // Whole-array or slice assignment inside loop (e.g., cnmass(1:4, iel) = ...)
+    if (auto des = lhs.getDefiningOp<hlfir::DesignateOp>()) {
+      if (!des.getIndices().empty()) {
+        auto mode = detectArrayWriteMode(des, rhs);
+        recordDesignateAccess(des, mode, asgn);
+        return;
+      }
+    }
+    handleScalarOrArrayWrite(lhs, rhs, asgn);
+  }
+
+  mlir::op2map::AccessMode detectArrayWriteMode(hlfir::DesignateOp lhsDes,
+                                                mlir::Value rhsVal) {
+    if (auto it = guardedArrayMinMax_.find(lhsDes.getOperation());
+        it != guardedArrayMinMax_.end())
+      return it->second;
+
+    // Check if rhsVal is an associative update referencing a load of the SAME designate!
+    mlir::Operation *def = rhsVal.getDefiningOp();
+    while (def) {
+      if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
+        def = nr.getVal().getDefiningOp();
+      else
+        break;
+    }
+    if (!def)
+      return mlir::op2map::AccessMode::write;
+
+    auto isSameElemLoad = [&](mlir::Value v) -> bool {
+      while (v) {
+        if (auto nr = v.getDefiningOp<hlfir::NoReassocOp>()) {
+          v = nr.getVal();
+          continue;
+        }
+        break;
+      }
+      if (auto ld = v.getDefiningOp<fir::LoadOp>()) {
+        if (auto rDes = ld.getMemref().getDefiningOp<hlfir::DesignateOp>())
+          return sameDesignate(lhsDes, rDes);
+      }
+      return false;
+    };
+
+    if (auto addf = llvm::dyn_cast<mlir::arith::AddFOp>(def)) {
+      if (isSameElemLoad(addf.getLhs()) || isSameElemLoad(addf.getRhs()))
+        return mlir::op2map::AccessMode::inc;
+    } else if (auto addi = llvm::dyn_cast<mlir::arith::AddIOp>(def)) {
+      if (isSameElemLoad(addi.getLhs()) || isSameElemLoad(addi.getRhs()))
+        return mlir::op2map::AccessMode::inc;
+    } else if (auto subf = llvm::dyn_cast<mlir::arith::SubFOp>(def)) {
+      if (isSameElemLoad(subf.getLhs()))
+        return mlir::op2map::AccessMode::inc;
+    } else if (auto subi = llvm::dyn_cast<mlir::arith::SubIOp>(def)) {
+      if (isSameElemLoad(subi.getLhs()))
+        return mlir::op2map::AccessMode::inc;
+    } else if (auto minf = llvm::dyn_cast<mlir::arith::MinimumFOp>(def)) {
+      if (isSameElemLoad(minf.getLhs()) || isSameElemLoad(minf.getRhs()))
+        return mlir::op2map::AccessMode::min;
+    } else if (auto minnf = llvm::dyn_cast<mlir::arith::MinNumFOp>(def)) {
+      if (isSameElemLoad(minnf.getLhs()) || isSameElemLoad(minnf.getRhs()))
+        return mlir::op2map::AccessMode::min;
+    } else if (auto mini = llvm::dyn_cast<mlir::arith::MinSIOp>(def)) {
+      if (isSameElemLoad(mini.getLhs()) || isSameElemLoad(mini.getRhs()))
+        return mlir::op2map::AccessMode::min;
+    } else if (auto maxf = llvm::dyn_cast<mlir::arith::MaximumFOp>(def)) {
+      if (isSameElemLoad(maxf.getLhs()) || isSameElemLoad(maxf.getRhs()))
+        return mlir::op2map::AccessMode::max;
+    } else if (auto maxnf = llvm::dyn_cast<mlir::arith::MaxNumFOp>(def)) {
+      if (isSameElemLoad(maxnf.getLhs()) || isSameElemLoad(maxnf.getRhs()))
+        return mlir::op2map::AccessMode::max;
+    } else if (auto maxi = llvm::dyn_cast<mlir::arith::MaxSIOp>(def)) {
+      if (isSameElemLoad(maxi.getLhs()) || isSameElemLoad(maxi.getRhs()))
+        return mlir::op2map::AccessMode::max;
+    } else if (auto sel = llvm::dyn_cast<mlir::arith::SelectOp>(def)) {
+      // Flang lowers MIN/MAX to arith.cmpf + arith.select!
+      if (isSameElemLoad(sel.getTrueValue()) ||
+          isSameElemLoad(sel.getFalseValue())) {
+        if (auto cmp = sel.getCondition().getDefiningOp<mlir::arith::CmpFOp>()) {
+          bool lt = cmp.getPredicate() == mlir::arith::CmpFPredicate::OLT ||
+                    cmp.getPredicate() == mlir::arith::CmpFPredicate::OLE;
+          bool gt = cmp.getPredicate() == mlir::arith::CmpFPredicate::OGT ||
+                    cmp.getPredicate() == mlir::arith::CmpFPredicate::OGE;
+          bool sameIsTrue = isSameElemLoad(sel.getTrueValue());
+          bool sameIsLhs = isSameElemLoad(cmp.getLhs());
+          if ((lt && (sameIsLhs == sameIsTrue)) ||
+              (gt && (sameIsLhs != sameIsTrue)))
+            return mlir::op2map::AccessMode::min;
+          if ((gt && (sameIsLhs == sameIsTrue)) ||
+              (lt && (sameIsLhs != sameIsTrue)))
+            return mlir::op2map::AccessMode::max;
+        }
+      }
+    }
+
+    return mlir::op2map::AccessMode::write;
+  }
+
+  void handleScalarOrArrayWrite(mlir::Value lhs, mlir::Value rhs,
+                                mlir::Operation *op) {
+    if (auto des = lhs.getDefiningOp<hlfir::DesignateOp>()) {
+      if (!des.getIndices().empty()) {
+        auto mode = detectArrayWriteMode(des, rhs);
+        recordDesignateAccess(des, mode, op);
+        return;
+      }
+    }
+
+    // Ignore stores to the loop's own IV slot.
+    if (ivSlots_.count(lhs.getAsOpaquePointer()))
+      return;
+
+    // Check if writing to a whole array (no indices).
+    if (inspectFortranType(lhs.getType()).isArray) {
+      recordWholeArrayTarget(lhs, mlir::op2map::AccessMode::write, op);
+      return;
+    }
+
+    // Check if writing to a loop-carried scalar slot (reduction vs dependence).
+    if (loopCarriedSlots_.count(lhs.getAsOpaquePointer())) {
+      if (handledReductionSlots_.count(lhs.getAsOpaquePointer()))
+        return;
+      auto redMode = detectScalarReductionMode(lhs, rhs);
+      if (redMode.has_value()) {
+        handledReductionSlots_.insert(lhs.getAsOpaquePointer());
+        AnalyzedAccess acc;
+        if (const auto *var = inv_.lookupVar(lhs)) {
+          acc.targetKey = var->canonicalKey;
+          acc.targetName = var->shortName;
+          acc.dummyArgIdx = var->dummyArgIdx;
+          acc.elementType = var->typeInfo.elementType;
+        } else {
+          acc.targetKey = "scalar_reduction";
+          acc.targetName = "reduction";
+        }
+        acc.targetKind = "global";
+        acc.mode = *redMode;
+        mergeOrInsertAccess(std::move(acc));
+      } else {
+        std::string vname = "scalar";
+        if (const auto *var = inv_.lookupVar(lhs))
+          vname = var->shortName;
+        // Integer counter like `icp = icp + 1` inside a CSR loop is a loop-carried dep!
+        addIssueUnique(result_.issues,
+                       {diag::E_LOOP_CARRIED_DEP, DiagnosticSeverity::Error,
+                        "Loop-carried scalar dependence on '" + vname + "'",
+                        op->getName().getStringRef().str()});
+      }
+      slotEnv_.erase(lhs.getAsOpaquePointer());
+      return;
+    }
+
+    // Otherwise, local temporary scalar (e.g. `iel = ielsort(kk)`, `ind = ielnd(jj, iel)`):
+    // forward its symbolic expression!
+    ExprPtr valExpr = evalVal(rhs);
+    if (valExpr && valExpr->kind != ExprKind::Unknown) {
+      bindSlot(lhs, valExpr);
+    } else {
+      slotEnv_.erase(lhs.getAsOpaquePointer());
+    }
+
+    // If writing to a non-local global/dummy scalar outside a reduction:
+    if (const auto *var = inv_.lookupVar(lhs)) {
+      if (var->isGlobal) {
+        addIssueUnique(result_.issues,
+                       {diag::E_GLOBAL_STATE_MUTATION,
+                        DiagnosticSeverity::Error,
+                        "Writes module global scalar '" + var->shortName + "'",
+                        op->getName().getStringRef().str()});
+      }
+    }
+  }
+
+  std::optional<mlir::op2map::AccessMode>
+  detectScalarReductionMode(mlir::Value slot, mlir::Value rhsVal) const {
+    mlir::Operation *def = rhsVal.getDefiningOp();
+    while (def) {
+      if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
+        def = nr.getVal().getDefiningOp();
+      else
+        break;
+    }
+    if (!def)
+      return std::nullopt;
+
+    auto isLoadOfSlot = [&](mlir::Value v) -> bool {
+      if (auto ld = v.getDefiningOp<fir::LoadOp>())
+        return ld.getMemref() == slot;
+      return false;
+    };
+
+    if (auto addf = llvm::dyn_cast<mlir::arith::AddFOp>(def)) {
+      if (isLoadOfSlot(addf.getLhs()) || isLoadOfSlot(addf.getRhs()))
+        return mlir::op2map::AccessMode::inc;
+    } else if (auto subf = llvm::dyn_cast<mlir::arith::SubFOp>(def)) {
+      if (isLoadOfSlot(subf.getLhs()))
+        return mlir::op2map::AccessMode::inc;
+    } else if (auto addi = llvm::dyn_cast<mlir::arith::AddIOp>(def)) {
+      // Distinguish integer sum reduction from index cursor `icp = icp + 1`!
+      bool rhsIsConst1 = false;
+      if (auto c = tryEvalConstInt(addi.getRhs()); c && *c == 1)
+        rhsIsConst1 = true;
+      if (auto c = tryEvalConstInt(addi.getLhs()); c && *c == 1)
+        rhsIsConst1 = true;
+      if ((isLoadOfSlot(addi.getLhs()) || isLoadOfSlot(addi.getRhs())) &&
+          !rhsIsConst1)
+        return mlir::op2map::AccessMode::inc;
+    } else if (auto minf = llvm::dyn_cast<mlir::arith::MinimumFOp>(def)) {
+      if (isLoadOfSlot(minf.getLhs()) || isLoadOfSlot(minf.getRhs()))
+        return mlir::op2map::AccessMode::min;
+    } else if (auto minnf = llvm::dyn_cast<mlir::arith::MinNumFOp>(def)) {
+      if (isLoadOfSlot(minnf.getLhs()) || isLoadOfSlot(minnf.getRhs()))
+        return mlir::op2map::AccessMode::min;
+    } else if (auto mini = llvm::dyn_cast<mlir::arith::MinSIOp>(def)) {
+      if (isLoadOfSlot(mini.getLhs()) || isLoadOfSlot(mini.getRhs()))
+        return mlir::op2map::AccessMode::min;
+    } else if (auto maxf = llvm::dyn_cast<mlir::arith::MaximumFOp>(def)) {
+      if (isLoadOfSlot(maxf.getLhs()) || isLoadOfSlot(maxf.getRhs()))
+        return mlir::op2map::AccessMode::max;
+    } else if (auto maxnf = llvm::dyn_cast<mlir::arith::MaxNumFOp>(def)) {
+      if (isLoadOfSlot(maxnf.getLhs()) || isSameSlotLoad(maxnf.getRhs(), slot))
+        return mlir::op2map::AccessMode::max;
+    } else if (auto maxi = llvm::dyn_cast<mlir::arith::MaxSIOp>(def)) {
+      if (isLoadOfSlot(maxi.getLhs()) || isLoadOfSlot(maxi.getRhs()))
+        return mlir::op2map::AccessMode::max;
+    } else if (auto sel = llvm::dyn_cast<mlir::arith::SelectOp>(def)) {
+      if (isLoadOfSlot(sel.getTrueValue()) || isLoadOfSlot(sel.getFalseValue())) {
+        if (auto cmp = sel.getCondition().getDefiningOp<mlir::arith::CmpFOp>()) {
+          bool lt = cmp.getPredicate() == mlir::arith::CmpFPredicate::OLT ||
+                    cmp.getPredicate() == mlir::arith::CmpFPredicate::OLE;
+          bool gt = cmp.getPredicate() == mlir::arith::CmpFPredicate::OGT ||
+                    cmp.getPredicate() == mlir::arith::CmpFPredicate::OGE;
+          bool sameIsTrue = isLoadOfSlot(sel.getTrueValue());
+          bool sameIsLhs = isLoadOfSlot(cmp.getLhs());
+          if ((lt && (sameIsLhs == sameIsTrue)) ||
+              (gt && (sameIsLhs != sameIsTrue)))
+            return mlir::op2map::AccessMode::min;
+          if ((gt && (sameIsLhs == sameIsTrue)) ||
+              (lt && (sameIsLhs != sameIsTrue)))
+            return mlir::op2map::AccessMode::max;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  static bool isSameSlotLoad(mlir::Value v, mlir::Value slot) {
+    if (auto ld = v.getDefiningOp<fir::LoadOp>())
+      return ld.getMemref() == slot;
+    return false;
+  }
+
+  void recordDesignateAccess(hlfir::DesignateOp des,
+                             mlir::op2map::AccessMode mode,
+                             mlir::Operation *anchorOp) {
+    auto baseOpt = resolveDesignateBase(des);
+    if (!baseOpt) {
+      addIssueUnique(result_.issues,
+                     {diag::E_UNDERDEFINED_BASE_ARRAY,
+                      DiagnosticSeverity::Warning,
+                      "Could not resolve base array for hlfir.designate",
+                      "hlfir.designate"});
+      return;
+    }
+    const BaseArrayRef &base = *baseOpt;
+    std::vector<ExprPtr> subs = evalDesignateSubscripts(des);
+
+    // Local small scratch arrays (e.g. `nodes(0:3)`, `psi1(4)`, `l1(2)`) inside a loop:
+    // Not a mesh dat! Check only for loop-carried vector reduction (like `l1(1:2) = ... + l1(1:2)`).
+    if (base.isLocalArray && !base.typeInfo.isAllocatable &&
+        !base.typeInfo.isPointer) {
+      bool allSmallStatic = !base.typeInfo.staticShape.empty();
+      for (int64_t d : base.typeInfo.staticShape) {
+        if (d <= 0 || d > kMaxSmallFixedArity)
+          allSmallStatic = false;
+      }
+      if (allSmallStatic)
+        return;
+    }
+
+    // Identify which subscript is the entity dimension vs component dimensions.
+    int entityDim = -1;
+    std::string compSelector = "static";
+    std::vector<int64_t> perEntityShape;
+
+    if (subs.size() == 1) {
+      entityDim = 0;
+      perEntityShape.push_back(1);
+    } else if (subs.size() >= 2) {
+      // Heuristic matching Fortran AoS/SoA conventions:
+      // Prefer the dimension whose static shape is dynamic ('?') or whose declared extent matches loop bound,
+      // OR the dimension that depends on primaryLoopId while other dims are small static / component selectors!
+      int lastDepDim = -1;
+      int dynamicDim = -1;
+      for (size_t d = 0; d < subs.size(); ++d) {
+        bool isSmallStaticDim =
+            d < base.typeInfo.staticShape.size() &&
+            base.typeInfo.staticShape[d] > 0 &&
+            base.typeInfo.staticShape[d] <= kMaxSmallFixedArity;
+        if (!isSmallStaticDim)
+          dynamicDim = static_cast<int>(d);
+        if (subs[d] && subs[d]->dependsOnLoopIV(primaryLoopId_) &&
+            !subs[d]->isConstantOrFixedSmall()) {
+          if (!isSmallStaticDim)
+            lastDepDim = static_cast<int>(d);
+        }
+      }
+      if (lastDepDim >= 0)
+        entityDim = lastDepDim;
+      else if (dynamicDim >= 0)
+        entityDim = dynamicDim;
+      else
+        entityDim = static_cast<int>(subs.size()) - 1;
+
+      for (size_t d = 0; d < subs.size(); ++d) {
+        if (static_cast<int>(d) == entityDim)
+          continue;
+        if (d < base.typeInfo.staticShape.size() &&
+            base.typeInfo.staticShape[d] > 0)
+          perEntityShape.push_back(base.typeInfo.staticShape[d]);
+        else
+          perEntityShape.push_back(-1);
+
+        // Check if a component dimension is indexed by a runtime array (like BookLeaf's `ielfc(s, iel)`)!
+        if (subs[d] && subs[d]->indirectionDepth() >= 1) {
+          std::vector<SymbolicExpr::ArrayReadRef> compReads;
+          subs[d]->collectArrayReadChain(compReads);
+          if (!compReads.empty()) {
+            compSelector = "runtime:" + compReads.back().arrayName;
+            addIssueUnique(result_.issues,
+                           {diag::E_RUNTIME_COMPONENT_INDEX,
+                            DiagnosticSeverity::Info,
+                            "Component dimension indexed at runtime via '" +
+                                compReads.back().arrayName + "'",
+                            "hlfir.designate"});
+          }
+        }
+      }
+    }
+
+    AnalyzedAccess acc;
+    acc.targetKey = base.key;
+    acc.targetName = base.name;
+    acc.targetKind = "dat";
+    acc.elementType = base.typeInfo.elementType;
+    acc.perEntityShape = perEntityShape.empty()
+                             ? std::vector<int64_t>{1}
+                             : perEntityShape;
+    acc.dummyArgIdx = base.dummyArgIdx;
+    acc.mode = mode;
+    acc.componentSelector = compSelector;
+    acc.allSubscripts = subs;
+    acc.targetDeclaredExtents = base.declaredExtents;
+
+    if (entityDim < 0 || static_cast<size_t>(entityDim) >= subs.size() ||
+        !subs[entityDim]) {
+      addIssueUnique(result_.issues,
+                     {diag::E_UNDERDEFINED_INDEX_EXPR,
+                      DiagnosticSeverity::Warning,
+                      "Missing entity subscript on '" + base.name + "'",
+                      "hlfir.designate"});
+      mergeOrInsertAccess(std::move(acc));
+      return;
+    }
+
+    ExprPtr entExpr = subs[entityDim];
+    acc.entityIndexExpr = entExpr;
+    acc.indirectionDepth = entExpr->indirectionDepth();
+
+    if (entExpr->containsUnknown()) {
+      addIssueUnique(result_.issues,
+                     {diag::E_UNDERDEFINED_INDEX_EXPR,
+                      DiagnosticSeverity::Warning,
+                      "Unresolved index expression on '" + base.name + "': " +
+                          entExpr->toString(),
+                      "hlfir.designate"});
+    } else if (acc.indirectionDepth == 0) {
+      if (!entExpr->dependsOnLoopIV(primaryLoopId_)) {
+        // Doesn't depend on primary loop IV!
+        if (mode == mlir::op2map::AccessMode::read) {
+          // Loop-invariant table/config read (e.g. `iflag`, constant param array)
+          acc.targetKind = "global";
+        } else {
+          // Writing to an index independent of primary IV (e.g. `mxarray(icp) = ...`)
+          addIssueUnique(result_.issues,
+                         {diag::E_LOOP_CARRIED_DEP, DiagnosticSeverity::Error,
+                          "Array '" + base.name +
+                              "' written at index independent of primary loop IV: " +
+                              entExpr->toString(),
+                          anchorOp->getName().getStringRef().str()});
+        }
+      } else {
+        auto aff = entExpr->extractAffineInIV(primaryLoopId_);
+        if (!aff) {
+          addIssueUnique(result_.issues,
+                         {diag::E_NON_AFFINE_INDEX, DiagnosticSeverity::Warning,
+                          "Non-affine direct index on '" + base.name + "': " +
+                              entExpr->toString(),
+                          "hlfir.designate"});
+        } else if (aff->first != 1 || aff->second != 0) {
+          addIssueUnique(result_.issues,
+                         {diag::E_STENCIL_SHIFTED_INDEX,
+                          DiagnosticSeverity::Error,
+                          "Shifted/strided direct index on '" + base.name +
+                              "': " + entExpr->toString(),
+                          "hlfir.designate"});
+        }
+      }
+    } else if (acc.indirectionDepth == 1) {
+      // Single indirection: extract map & map column(s).
+      std::vector<SymbolicExpr::ArrayReadRef> chain;
+      entExpr->collectArrayReadChain(chain);
+      if (!chain.empty()) {
+        const auto &mapRef = chain.back();
+        acc.mapChainKeys.push_back(mapRef.arrayKey);
+        acc.mapChainNames.push_back(mapRef.arrayName);
+        extractMapColumnInfo(mapRef.node, acc);
+        // Check for signed dual-purpose map usage (`-ielmat(iel)` or `abs(ielreg(iel))`)
+        if ((entExpr->kind == ExprKind::Affine && entExpr->affineScale < 0) ||
+            (entExpr->kind == ExprKind::Binary &&
+             (entExpr->binOp == BinaryOp::Neg ||
+              entExpr->binOp == BinaryOp::Abs))) {
+          addIssueUnique(result_.issues,
+                         {diag::E_SIGNED_DUAL_PURPOSE_MAP,
+                          DiagnosticSeverity::Warning,
+                          "Indirection applies sign/abs transform to map '" +
+                              mapRef.arrayName + "'",
+                          "hlfir.designate"});
+        }
+      }
+      // Check OP2 indirect write restrictions!
+      if (mode == mlir::op2map::AccessMode::write) {
+        addIssueUnique(result_.issues,
+                       {diag::E_INDIRECT_WRITE_CONFLICT,
+                        DiagnosticSeverity::Error,
+                        "Non-reduction indirect WRITE to '" + base.name +
+                            "' (potential race)",
+                        anchorOp->getName().getStringRef().str()});
+      } else if (mode == mlir::op2map::AccessMode::rw) {
+        addIssueUnique(result_.issues,
+                       {diag::E_INDIRECT_RW_CONFLICT, DiagnosticSeverity::Error,
+                        "Non-reduction indirect RW on '" + base.name +
+                            "' (potential race)",
+                        anchorOp->getName().getStringRef().str()});
+      }
+    } else {
+      // Depth >= 2: Double (or deeper) indirection!
+      std::vector<SymbolicExpr::ArrayReadRef> chain;
+      entExpr->collectArrayReadChain(chain);
+      for (const auto &m : chain) {
+        acc.mapChainKeys.push_back(m.arrayKey);
+        acc.mapChainNames.push_back(m.arrayName);
+      }
+      bool outerIsPermutation = false;
+      if (!chain.empty()) {
+        if (opts_.isPermutationMap &&
+            opts_.isPermutationMap(chain.front().arrayKey,
+                                   chain.front().arrayName)) {
+          outerIsPermutation = true;
+        } else {
+          // Structural heuristic: 1D array with "sort"/"perm" name when no global info yet.
+          std::string low = llvm::StringRef(chain.front().arrayName).lower();
+          if (chain.front().node && chain.front().node->subscripts.size() == 1 &&
+              (low.find("sort") != std::string::npos ||
+               low.find("perm") != std::string::npos))
+            outerIsPermutation = true;
+        }
+      }
+      if (outerIsPermutation && acc.indirectionDepth == 2) {
+        addIssueUnique(result_.issues,
+                       {diag::E_DOUBLE_INDIRECTION_PERMUTATION,
+                        DiagnosticSeverity::Warning,
+                        "Double indirection via permutation map '" +
+                            chain.front().arrayName + "' -> '" +
+                            chain.back().arrayName + "' on '" + base.name + "'",
+                        "hlfir.designate"});
+      } else {
+        std::string chainStr;
+        for (size_t i = 0; i < chain.size(); ++i) {
+          if (i > 0)
+            chainStr += " -> ";
+          chainStr += chain[i].arrayName;
+        }
+        addIssueUnique(result_.issues,
+                       {diag::E_DOUBLE_INDIRECTION, DiagnosticSeverity::Error,
+                        "Indirection depth " +
+                            std::to_string(acc.indirectionDepth) + " (" +
+                            chainStr + ") on '" + base.name + "'",
+                        "hlfir.designate"});
+      }
+    }
+
+    mergeOrInsertAccess(std::move(acc));
+  }
+
+  void extractMapColumnInfo(const SymbolicExpr *mapNode, AnalyzedAccess &acc) {
+    if (!mapNode || mapNode->kind != ExprKind::ArrayRead)
+      return;
+    if (mapNode->subscripts.size() == 1) {
+      acc.mapCols.push_back(0);
+      return;
+    }
+    for (const auto &sub : mapNode->subscripts) {
+      if (!sub || sub->dependsOnLoopIV(primaryLoopId_))
+        continue;
+      if (sub->kind == ExprKind::ConstInt) {
+        acc.mapCols.push_back(sub->constVal - 1); // 0-based
+      } else if (sub->kind == ExprKind::LoopIV && sub->isFixedSmallRange) {
+        acc.mapColsAll = true;
+        for (int64_t c = sub->rangeLow; c <= sub->rangeHigh; ++c)
+          acc.mapCols.push_back(c - 1);
+      } else if (sub->isConstantOrFixedSmall()) {
+        // e.g. MOD(jj, 4) + 1 covers all fixed small columns
+        acc.mapColsAll = true;
+      } else {
+        acc.mapColsDynamic = true;
+      }
+    }
+  }
+
+  void handleCallInsideLoop(mlir::Operation *callOp, const std::string &callee,
+                            bool isIndirect,
+                            const llvm::SmallVector<mlir::Value> &args) {
+    if (isIndirect) {
+      addIssueUnique(result_.issues,
+                     {diag::E_INDIRECT_PROC_PTR_CALL, DiagnosticSeverity::Error,
+                      "Indirect procedure-pointer call inside loop",
+                      callOp->getName().getStringRef().str()});
+      return;
+    }
+
+    if (isKnownPureIntrinsicOrMath(callee) ||
+        isKnownIgnorableRuntimeCall(callee))
+      return;
+
+    std::string rtCat = classifyRuntimeCallee(callee);
+    if (rtCat == "alloc" || rtCat == "dealloc" || rtCat == "move_alloc") {
+      addIssueUnique(result_.issues,
+                     {diag::E_DYNAMIC_ALLOC_IN_LOOP, DiagnosticSeverity::Error,
+                      "Dynamic memory op '" + callee + "' inside loop",
+                      "fir.call"});
+      return;
+    }
+    if (rtCat == "io") {
+      addIssueUnique(result_.issues,
+                     {diag::E_IO_IN_LOOP, DiagnosticSeverity::Error,
+                      "I/O call '" + callee + "' inside loop", "fir.call"});
+      return;
+    }
+    if (rtCat == "mpi") {
+      addIssueUnique(result_.issues,
+                     {diag::E_MPI_IN_LOOP, DiagnosticSeverity::Error,
+                      "MPI/comms call '" + callee + "' inside loop",
+                      "fir.call"});
+      return;
+    }
+
+    // Query interprocedural callee summary if provided!
+    if (opts_.calleeLookup) {
+      CalleeEffectHook hook = opts_.calleeLookup(callee);
+      if (hook.known) {
+        if (hook.hasAlloc)
+          addIssueUnique(result_.issues,
+                         {diag::E_DYNAMIC_ALLOC_IN_LOOP,
+                          DiagnosticSeverity::Error,
+                          "Callee '" + demangleFlangSymbol(callee) +
+                              "' performs dynamic allocation",
+                          "fir.call"});
+        if (hook.hasIO)
+          addIssueUnique(result_.issues,
+                         {diag::E_IO_IN_LOOP, DiagnosticSeverity::Error,
+                          "Callee '" + demangleFlangSymbol(callee) +
+                              "' performs I/O",
+                          "fir.call"});
+        if (hook.hasMPI)
+          addIssueUnique(result_.issues,
+                         {diag::E_MPI_IN_LOOP, DiagnosticSeverity::Error,
+                          "Callee '" + demangleFlangSymbol(callee) +
+                              "' performs MPI/comms",
+                          "fir.call"});
+        if (hook.hasIndirectCall)
+          addIssueUnique(result_.issues,
+                         {diag::E_INDIRECT_PROC_PTR_CALL,
+                          DiagnosticSeverity::Error,
+                          "Callee '" + demangleFlangSymbol(callee) +
+                              "' invokes procedure pointer",
+                          "fir.call"});
+        if (hook.hasGlobalWrite)
+          addIssueUnique(result_.issues,
+                         {diag::E_GLOBAL_STATE_MUTATION,
+                          DiagnosticSeverity::Error,
+                          "Callee '" + demangleFlangSymbol(callee) +
+                              "' mutates global state",
+                          "fir.call"});
+
+        // Instantiate callee parameter accesses at this call site!
+        std::string calleeDisp = demangleFlangSymbol(callee);
+        for (const auto &eff : hook.paramEffects) {
+          if (eff.paramIdx >= 0 &&
+              static_cast<size_t>(eff.paramIdx) < args.size()) {
+            mlir::Value actual = unwrapHLFIRValue(args[eff.paramIdx]);
+            if (eff.isIndirectViaParam && eff.indexParamIdx >= 0 &&
+                static_cast<size_t>(eff.indexParamIdx) < args.size()) {
+              // Hidden indirect access inside callee! E.g. eos_param(:, imat(ii))!
+              auto arrBase = resolveArrayValue(actual);
+              mlir::Value idxActual = unwrapHLFIRValue(args[eff.indexParamIdx]);
+              ExprPtr idxExpr;
+              // Fortran passes array elements like `imat(ii)` by reference (hlfir.designate result).
+              if (auto idxDes = idxActual.getDefiningOp<hlfir::DesignateOp>();
+                  idxDes && !idxDes.getIndices().empty()) {
+                if (auto mapBase = resolveDesignateBase(idxDes)) {
+                  idxExpr = SymbolicExpr::makeArrayRead(
+                      mapBase->key, mapBase->name,
+                      evalDesignateSubscripts(idxDes));
+                }
+              }
+              if (!idxExpr)
+                idxExpr = evalVal(args[eff.indexParamIdx]);
+              if (arrBase && idxExpr) {
+                AnalyzedAccess acc;
+                acc.targetKey = arrBase->key;
+                acc.targetName = arrBase->name;
+                acc.targetKind = "dat";
+                acc.elementType = arrBase->typeInfo.elementType;
+                acc.mode = eff.mode;
+                acc.indirectionDepth = idxExpr->indirectionDepth();
+                acc.entityIndexExpr = idxExpr;
+                acc.calleePath.push_back(calleeDisp);
+                std::vector<SymbolicExpr::ArrayReadRef> chain;
+                idxExpr->collectArrayReadChain(chain);
+                for (const auto &m : chain) {
+                  acc.mapChainKeys.push_back(m.arrayKey);
+                  acc.mapChainNames.push_back(m.arrayName);
+                }
+                if (acc.indirectionDepth == 1)
+                  acc.mapCols.push_back(0);
+                mergeOrInsertAccess(std::move(acc));
+              }
+            } else if (auto des = actual.getDefiningOp<hlfir::DesignateOp>()) {
+              if (!des.getIndices().empty()) {
+                recordDesignateAccess(des, eff.mode, callOp);
+              }
+            } else if (auto arrBase = resolveArrayValue(actual)) {
+              // Whole array passed to helper inside loop (invariant or direct)
+              AnalyzedAccess acc;
+              acc.targetKey = arrBase->key;
+              acc.targetName = arrBase->name;
+              acc.targetKind = "global";
+              acc.mode = eff.mode;
+              acc.calleePath.push_back(calleeDisp);
+              mergeOrInsertAccess(std::move(acc));
+            }
+          }
+        }
+        return;
+      }
+    }
+
+    // Unresolved callee in intraprocedural mode.
+    addIssueUnique(result_.issues,
+                   {diag::E_UNRESOLVED_CALLEE, DiagnosticSeverity::Warning,
+                    "Unresolved call to '" + demangleFlangSymbol(callee) +
+                        "' inside loop",
+                    "fir.call"});
+  }
+
+  void recordWholeArrayTarget(mlir::Value val, mlir::op2map::AccessMode mode,
+                              mlir::Operation *op) {
+    mlir::Value cur = unwrapHLFIRValue(val);
+    if (auto des = cur.getDefiningOp<hlfir::DesignateOp>()) {
+      if (auto base = resolveDesignateBase(des)) {
+        AnalyzedAccess acc;
+        acc.targetKey = base->key;
+        acc.targetName = base->name;
+        acc.targetKind = "dat";
+        acc.elementType = base->typeInfo.elementType;
+        acc.dummyArgIdx = base->dummyArgIdx;
+        acc.mode = mode;
+        acc.targetDeclaredExtents = base->declaredExtents;
+        mergeOrInsertAccess(std::move(acc));
+        return;
+      }
+    }
+    if (auto base = resolveArrayValue(val)) {
+      AnalyzedAccess acc;
+      acc.targetKey = base->key;
+      acc.targetName = base->name;
+      acc.targetKind = "dat";
+      acc.elementType = base->typeInfo.elementType;
+      acc.dummyArgIdx = base->dummyArgIdx;
+      acc.mode = mode;
+      acc.targetDeclaredExtents = base->declaredExtents;
+      mergeOrInsertAccess(std::move(acc));
+    }
+  }
+
+  void inspectWholeArrayRHS(mlir::Value rhs, mlir::Operation *anchor) {
+    mlir::Operation *def = rhs.getDefiningOp();
+    if (!def)
+      return;
+    if (auto elem = llvm::dyn_cast<hlfir::ElementalOp>(def)) {
+      // Inside hlfir.elemental, block args are the implicit element-wise loop IVs!
+      mlir::Block &b = *elem.getBody();
+      int ivNum = 0;
+      for (mlir::BlockArgument barg : b.getArguments()) {
+        int lid = (ivNum == static_cast<int>(b.getNumArguments()) - 1)
+                      ? primaryLoopId_
+                      : (-200 - ivNum);
+        bindIV(barg, SymbolicExpr::makeLoopIV(lid, "eiv" + std::to_string(ivNum)));
+        ++ivNum;
+      }
+      analyzeBlockOps(b, primaryLoopId_);
+      return;
+    }
+    if (inspectFortranType(rhs.getType()).isArray) {
+      recordWholeArrayTarget(rhs, mlir::op2map::AccessMode::read, anchor);
+    }
+  }
+
+  void mergeOrInsertAccess(AnalyzedAccess acc) {
+    // Merge accesses to the same (targetKey, targetKind, mapChainKeys)
+    for (auto &ex : result_.accesses) {
+      if (ex.targetKey == acc.targetKey && ex.targetKind == acc.targetKind &&
+          ex.mapChainKeys == acc.mapChainKeys) {
+        ex.mode = mergeAccessModes(ex.mode, acc.mode);
+        for (int64_t col : acc.mapCols) {
+          if (std::find(ex.mapCols.begin(), ex.mapCols.end(), col) ==
+              ex.mapCols.end())
+            ex.mapCols.push_back(col);
+        }
+        ex.mapColsAll = ex.mapColsAll || acc.mapColsAll;
+        ex.mapColsDynamic = ex.mapColsDynamic || acc.mapColsDynamic;
+        if (ex.componentSelector == "static" &&
+            acc.componentSelector != "static")
+          ex.componentSelector = acc.componentSelector;
+        for (const auto &c : acc.calleePath) {
+          if (std::find(ex.calleePath.begin(), ex.calleePath.end(), c) ==
+              ex.calleePath.end())
+            ex.calleePath.push_back(c);
+        }
+        return;
+      }
+    }
+    result_.accesses.push_back(std::move(acc));
+  }
+
+  const FunctionInventory &inv_;
+  const LoopAnalysisOptions &opts_;
+  AnalyzedLoop &result_;
+  int primaryLoopId_ = 0;
+  int nextNestedLoopId_ = 1;
+
+  std::unordered_map<const void *, ExprPtr> ssaEnv_;
+  std::unordered_map<const void *, ExprPtr> slotEnv_;
+  std::unordered_map<const void *, int> ivSlots_;
+  std::unordered_set<const void *> loopCarriedSlots_;
+  std::unordered_set<const void *> handledReductionSlots_;
+  std::unordered_map<mlir::Operation *, mlir::op2map::AccessMode>
+      guardedArrayMinMax_;
+};
+
+// Check if an outer small fixed-arity loop (e.g. DO jj=1,4) wraps a single large inner loop (DO kk=1,nel).
+fir::DoLoopOp findInvertedMeshInnerLoop(fir::DoLoopOp outer) {
+  auto lbC = tryEvalConstInt(outer.getLowerBound());
+  auto ubC = tryEvalConstInt(outer.getUpperBound());
+  if (!lbC || !ubC || (*ubC - *lbC + 1) > kMaxSmallFixedArity || *ubC < *lbC)
+    return nullptr;
+
+  fir::DoLoopOp innerCandidate = nullptr;
+  int innerCount = 0;
+  for (mlir::Operation &op : outer.getRegion().front()) {
+    if (auto inner = llvm::dyn_cast<fir::DoLoopOp>(&op)) {
+      ++innerCount;
+      auto iLb = tryEvalConstInt(inner.getLowerBound());
+      auto iUb = tryEvalConstInt(inner.getUpperBound());
+      if (!(iLb && iUb && (*iUb - *iLb + 1) <= kMaxSmallFixedArity))
+        innerCandidate = inner;
+    }
+  }
+  return (innerCount == 1) ? innerCandidate : nullptr;
+}
+
+bool isTopLevelLoop(fir::DoLoopOp dl) {
+  mlir::Operation *parent = dl->getParentOp();
+  while (parent && !llvm::isa<mlir::func::FuncOp>(parent)) {
+    if (llvm::isa<fir::DoLoopOp>(parent))
+      return false;
+    parent = parent->getParentOp();
+  }
+  return true;
+}
+
+bool isInsideAnyDoLoop(mlir::Operation *op) {
+  mlir::Operation *parent = op->getParentOp();
+  while (parent && !llvm::isa<mlir::func::FuncOp>(parent)) {
+    if (llvm::isa<fir::DoLoopOp, hlfir::ElementalOp, hlfir::WhereOp>(parent))
+      return true;
+    parent = parent->getParentOp();
+  }
+  return false;
+}
+
+// Analyze a CFG natural loop (DO WHILE / EXIT / GOTO).
+AnalyzedLoop analyzeCFGLoop(const CFGNaturalLoop &nl,
+                            const FunctionInventory &inv,
+                            const LoopAnalysisOptions &opts, int seqIdx) {
+  AnalyzedLoop loop;
+  loop.loopId = inv.symName + "_cfgloop_" + std::to_string(seqIdx);
+  loop.enclosingFuncSym = inv.symName;
+  loop.enclosingFuncDisplay = inv.displayName;
+  loop.callContext = opts.callContext;
+  loop.loopKind = "cfg_loop";
+  loop.sourceLoc = nl.sourceLoc;
+  loop.anchorOp = nl.header && !nl.header->empty() ? &nl.header->front() : nullptr;
+  loop.boundExprStr = "cfg_while_or_goto";
+
+  bool isLinkedList = false;
+  bool hasEarlyExit = false;
+  bool hasDoLoopBackbone = false;
+  std::string nextMapName;
+
+  std::unordered_set<mlir::Block *> blockSet(nl.blocks.begin(), nl.blocks.end());
+  int exitEdges = 0;
+
+  // Scan blocks for linked-list pointer chasing `p = next(p)` and array accesses.
+  for (mlir::Block *blk : nl.blocks) {
+    for (mlir::Block *succ : blk->getSuccessors()) {
+      if (!blockSet.count(succ))
+        ++exitEdges;
+    }
+    for (mlir::Operation &op : *blk) {
+      if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(&op)) {
+        // Detect `icp = icpnext(icp)`!
+        if (auto ld = asgn.getRhs().getDefiningOp<fir::LoadOp>()) {
+          if (auto des = ld.getMemref().getDefiningOp<hlfir::DesignateOp>()) {
+            if (des.getIndices().size() == 1) {
+              mlir::Value idx = des.getIndices().front();
+              while (auto conv = idx.getDefiningOp<fir::ConvertOp>())
+                idx = conv.getValue();
+              if (auto idxLd = idx.getDefiningOp<fir::LoadOp>()) {
+                if (idxLd.getMemref() == asgn.getLhs()) {
+                  isLinkedList = true;
+                  if (const auto *var = inv.lookupVar(des.getMemref()))
+                    nextMapName = var->shortName;
+                }
+              }
+            }
+          }
+        }
+      } else if (llvm::isa<mlir::func::ReturnOp>(&op)) {
+        hasEarlyExit = true;
+      } else if (auto call = llvm::dyn_cast<fir::CallOp>(&op)) {
+        if (!call.getCalleeAttr()) {
+          addIssueUnique(loop.issues,
+                         {diag::E_INDIRECT_PROC_PTR_CALL,
+                          DiagnosticSeverity::Error,
+                          "Indirect procedure-pointer call in CFG loop",
+                          "fir.call"});
+        } else {
+          std::string rt =
+              classifyRuntimeCallee(call.getCalleeAttr().getRootReference());
+          if (rt == "alloc" || rt == "dealloc" || rt == "move_alloc")
+            addIssueUnique(loop.issues,
+                           {diag::E_DYNAMIC_ALLOC_IN_LOOP,
+                            DiagnosticSeverity::Error,
+                            "Dynamic alloc in CFG loop", "fir.call"});
+          else if (rt == "io")
+            addIssueUnique(loop.issues,
+                           {diag::E_IO_IN_LOOP, DiagnosticSeverity::Error,
+                            "I/O call in CFG loop", "fir.call"});
+          else if (rt == "mpi")
+            addIssueUnique(loop.issues,
+                           {diag::E_MPI_IN_LOOP, DiagnosticSeverity::Error,
+                            "MPI call in CFG loop", "fir.call"});
+        }
+      }
+    }
+  }
+
+  // Record array reads/writes inside the CFG loop so off-loop / mesh discovery sees them.
+  LoopBodyAnalyzer bodyAnalyzer(inv, opts, loop, /*primaryLoopId=*/0);
+  for (mlir::Block *blk : nl.blocks)
+    bodyAnalyzer.analyzeBlockOps(*blk, 0);
+
+  if (exitEdges > 1 || hasEarlyExit)
+    hasDoLoopBackbone = true;
+
+  if (isLinkedList) {
+    addIssueUnique(loop.issues,
+                   {diag::E_LINKED_LIST_TRAVERSAL, DiagnosticSeverity::Error,
+                    "Linked-list pointer chasing via '" +
+                        (nextMapName.empty() ? "next" : nextMapName) + "'",
+                    "cf.cond_br"});
+    loop.isMeshCandidate = true;
+  } else if (hasEarlyExit || exitEdges > 1) {
+    addIssueUnique(loop.issues,
+                   {diag::E_EARLY_EXIT_OR_RETURN, DiagnosticSeverity::Error,
+                    "Loop has multiple exits or early EXIT/RETURN",
+                    "cf.cond_br"});
+  } else {
+    addIssueUnique(loop.issues,
+                   {diag::E_UNSTRUCTURED_CFG_GOTO, DiagnosticSeverity::Warning,
+                    "Unstructured CFG loop (DO WHILE or GOTO)", "cf.cond_br"});
+  }
+
+  (void)hasDoLoopBackbone;
+  loop.classification = classifyAnalyzedLoop(loop);
+  return loop;
+}
+
+} // namespace
+
+mlir::op2map::LoopClassification
+classifyAnalyzedLoop(const AnalyzedLoop &loop) {
+  using C = mlir::op2map::LoopClassification;
+
+  bool hasHardNonOP2 = false;
+  bool hasNearMiss = false;
+  bool hasUnderdefined = false;
+
+  for (const auto &iss : loop.issues) {
+    if (iss.code == diag::E_DOUBLE_INDIRECTION ||
+        iss.code == diag::E_VARIABLE_ARITY_CSR ||
+        iss.code == diag::E_LINKED_LIST_TRAVERSAL ||
+        iss.code == diag::E_INDIRECT_RW_CONFLICT ||
+        iss.code == diag::E_INDIRECT_WRITE_CONFLICT ||
+        iss.code == diag::E_LOOP_CARRIED_DEP ||
+        iss.code == diag::E_STENCIL_SHIFTED_INDEX ||
+        iss.code == diag::E_DYNAMIC_ALLOC_IN_LOOP ||
+        iss.code == diag::E_IO_IN_LOOP ||
+        iss.code == diag::E_MPI_IN_LOOP ||
+        iss.code == diag::E_EARLY_EXIT_OR_RETURN ||
+        iss.code == diag::E_INDIRECT_PROC_PTR_CALL ||
+        iss.code == diag::E_GLOBAL_STATE_MUTATION) {
+      hasHardNonOP2 = true;
+    } else if (iss.code == diag::E_DOUBLE_INDIRECTION_PERMUTATION ||
+               iss.code == diag::E_ARGMIN_ARGMAX_REDUCTION ||
+               iss.code == diag::E_RUNTIME_COMPONENT_INDEX ||
+               iss.code == diag::E_INVERTED_ARITY_OUTER_LOOP ||
+               iss.code == diag::E_SIGNED_DUAL_PURPOSE_MAP ||
+               iss.code == diag::E_DYNAMIC_SET_ITERATION) {
+      hasNearMiss = true;
+    } else if (iss.code == diag::E_UNDERDEFINED_LOOP_BOUND ||
+               iss.code == diag::E_UNDERDEFINED_INDEX_EXPR ||
+               iss.code == diag::E_UNDERDEFINED_BASE_ARRAY ||
+               iss.code == diag::E_UNRESOLVED_CALLEE ||
+               iss.code == diag::E_SHAPE_ERASURE_UNRESOLVED ||
+               iss.code == diag::E_UNSUPPORTED_HLFIR_OP ||
+               iss.code == diag::E_NON_AFFINE_INDEX) {
+      hasUnderdefined = true;
+    } else if (iss.code == diag::E_UNSTRUCTURED_CFG_GOTO) {
+      hasHardNonOP2 = true;
+    }
+  }
+
+  // Determine whether this loop touches any mesh-like array data at all.
+  bool touchesAnyDat = false;
+  for (const auto &acc : loop.accesses) {
+    if (acc.targetKind == "dat") {
+      touchesAnyDat = true;
+      break;
+    }
+  }
+  if (!touchesAnyDat && !loop.isMeshCandidate) {
+    if (hasHardNonOP2 || hasUnderdefined) {
+      // Utility/setup/IO/string loop with zero mesh dat accesses -> non_mesh
+      if (loop.hasFixedSmallTripCount || loop.accesses.empty())
+        return C::non_mesh;
+    }
+    return C::non_mesh;
+  }
+
+  if (loop.hasFixedSmallTripCount && !loop.hasInvertedArityOuter)
+    return C::non_mesh;
+
+  if (hasHardNonOP2)
+    return C::non_op2;
+  if (hasUnderdefined)
+    return C::underdefined;
+  if (hasNearMiss)
+    return C::op2_near_miss;
+  return C::op2_conformant;
+}
+
+std::vector<AnalyzedLoop>
+analyzeFunctionLoops(const FunctionInventory &inv,
+                     const LoopAnalysisOptions &opts) {
+  std::vector<AnalyzedLoop> results;
+  if (inv.isDeclaration)
+    return results;
+
+  int loopSeq = 0;
+
+  // 1. Analyze top-level fir.do_loop nests.
+  for (fir::DoLoopOp dl : inv.doLoops) {
+    if (!isTopLevelLoop(dl))
+      continue;
+
+    AnalyzedLoop loop;
+    loop.loopId = inv.symName + "_loop_" + std::to_string(++loopSeq);
+    loop.enclosingFuncSym = inv.symName;
+    loop.enclosingFuncDisplay = inv.displayName;
+    loop.callContext = opts.callContext;
+    loop.loopKind = dl.getUnordered() ? "do_unordered" : "do_loop";
+    loop.sourceLoc = formatSourceLoc(dl.getLoc());
+    loop.anchorOp = dl;
+
+    // Check for inverted small-arity outer loop wrapping a mesh loop (e.g. DO jj=1,4; DO kk=1,nel)
+    fir::DoLoopOp primaryLoop = dl;
+    fir::DoLoopOp invertedInner = findInvertedMeshInnerLoop(dl);
+    if (invertedInner) {
+      primaryLoop = invertedInner;
+      loop.hasInvertedArityOuter = true;
+      addIssueUnique(loop.issues,
+                     {diag::E_INVERTED_ARITY_OUTER_LOOP,
+                      DiagnosticSeverity::Info,
+                      "Small fixed-arity outer loop wraps primary mesh loop",
+                      "fir.do_loop"});
+    }
+
+    auto lbC = tryEvalConstInt(primaryLoop.getLowerBound());
+    auto ubC = tryEvalConstInt(primaryLoop.getUpperBound());
+    auto stepC = tryEvalConstInt(primaryLoop.getStep());
+
+    LoopBodyAnalyzer analyzer(inv, opts, loop, /*primaryLoopId=*/0);
+    loop.lowerBound = analyzer.evalVal(primaryLoop.getLowerBound());
+    loop.upperBound = analyzer.evalVal(primaryLoop.getUpperBound());
+    loop.step = analyzer.evalVal(primaryLoop.getStep());
+
+    loop.boundExprStr = (loop.lowerBound ? loop.lowerBound->toString() : "?") +
+                        ".." +
+                        (loop.upperBound ? loop.upperBound->toString() : "?");
+    if (stepC && *stepC != 1)
+      loop.boundExprStr += ":" + std::to_string(*stepC);
+
+    if (lbC && ubC && *ubC >= *lbC) {
+      loop.constTripCount = *ubC - *lbC + 1;
+      if (loop.constTripCount <= kMaxSmallFixedArity)
+        loop.hasFixedSmallTripCount = true;
+    }
+
+    if (loop.upperBound && loop.upperBound->kind == ExprKind::ScalarVar) {
+      loop.inferredExtentKey = loop.upperBound->canonicalKey;
+      loop.inferredExtentName = loop.upperBound->name;
+      loop.isMeshCandidate = true;
+    } else if (loop.upperBound && loop.upperBound->kind == ExprKind::Unknown) {
+      addIssueUnique(loop.issues,
+                     {diag::E_UNDERDEFINED_LOOP_BOUND,
+                      DiagnosticSeverity::Warning,
+                      "Could not resolve loop upper bound: " +
+                          loop.upperBound->toString(),
+                      "fir.do_loop"});
+    }
+
+    if (invertedInner) {
+      // Bind outer small fixed-arity IV before analyzing inner primary loop!
+      auto oLb = tryEvalConstInt(dl.getLowerBound()).value_or(1);
+      auto oUb = tryEvalConstInt(dl.getUpperBound()).value_or(4);
+      auto outerIV = SymbolicExpr::makeLoopIV(999, "outer_k",
+                                              /*isFixedSmall=*/true, oLb, oUb);
+      analyzer.bindIV(dl.getInductionVar(), outerIV);
+      if (!dl.getRegionIterArgs().empty()) {
+        mlir::Value oIter = dl.getRegionIterArgs().front();
+        analyzer.bindIV(oIter, outerIV);
+        for (mlir::Operation &op : dl.getRegion().front()) {
+          if (auto st = llvm::dyn_cast<fir::StoreOp>(&op)) {
+            if (st.getValue() == oIter || st.getValue() == dl.getInductionVar()) {
+              analyzer.bindSlot(st.getMemref(), outerIV);
+              analyzer.markIVSlot(st.getMemref(), 999);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    analyzer.analyzeDoLoopRegion(primaryLoop, /*loopId=*/0,
+                                 /*isPrimaryLoop=*/true);
+
+    // Check if loop had a non-unit step
+    if (stepC && *stepC != 1) {
+      addIssueUnique(loop.issues,
+                     {diag::E_NON_AFFINE_INDEX, DiagnosticSeverity::Warning,
+                      "Non-unit loop step " + std::to_string(*stepC),
+                      "fir.do_loop"});
+    }
+
+    loop.classification = classifyAnalyzedLoop(loop);
+    results.push_back(std::move(loop));
+  }
+
+  // 2. Analyze unstructured CFG natural loops (DO WHILE, EXIT, GOTO).
+  int cfgSeq = 0;
+  for (const auto &nl : inv.cfgLoops) {
+    results.push_back(analyzeCFGLoop(nl, inv, opts, ++cfgSeq));
+  }
+
+  // 3. Analyze standalone whole-array ops outside explicit DO loops.
+  int waSeq = 0;
+  for (mlir::Operation *op : inv.wholeArrayOps) {
+    if (isInsideAnyDoLoop(op))
+      continue;
+    // Skip hlfir.elemental that feeds directly into an hlfir.assign (we analyze the assign).
+    if (llvm::isa<hlfir::ElementalOp>(op)) {
+      bool feedsAssign = false;
+      for (mlir::Operation *u : op->getUsers()) {
+        if (llvm::isa<hlfir::AssignOp>(u))
+          feedsAssign = true;
+      }
+      if (feedsAssign)
+        continue;
+    }
+
+    AnalyzedLoop loop;
+    loop.loopId = inv.symName + "_arrayop_" + std::to_string(++waSeq);
+    loop.enclosingFuncSym = inv.symName;
+    loop.enclosingFuncDisplay = inv.displayName;
+    loop.callContext = opts.callContext;
+    loop.loopKind =
+        llvm::isa<hlfir::SumOp, hlfir::MinvalOp, hlfir::MaxvalOp,
+                  hlfir::CountOp, hlfir::AnyOp, hlfir::AllOp, hlfir::ProductOp>(
+            op)
+            ? "array_reduction"
+            : "whole_array";
+    loop.sourceLoc = formatSourceLoc(op->getLoc());
+    loop.anchorOp = op;
+    loop.boundExprStr = "whole_array";
+
+    LoopBodyAnalyzer analyzer(inv, opts, loop, /*primaryLoopId=*/0);
+    analyzer.analyzeWholeArrayOp(op);
+
+    // Infer extent from the first dat's declared extent if present.
+    for (const auto &acc : loop.accesses) {
+      if (acc.targetKind == "dat" && !acc.targetDeclaredExtents.empty()) {
+        const auto &ext = acc.targetDeclaredExtents.back();
+        if (ext && ext->kind == ExprKind::ScalarVar) {
+          loop.inferredExtentKey = ext->canonicalKey;
+          loop.inferredExtentName = ext->name;
+          loop.boundExprStr = "1.." + ext->name;
+          loop.isMeshCandidate = true;
+          break;
+        }
+      }
+    }
+
+    loop.classification = classifyAnalyzedLoop(loop);
+    if (!loop.accesses.empty())
+      results.push_back(std::move(loop));
+  }
+
+  return results;
+}
+
+//===----------------------------------------------------------------------===//
+// Standalone MLIR Pass `--fua-loop-analysis` for Lit tests & fua-opt
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+struct FUALoopAnalysisPass
+    : public mlir::PassWrapper<FUALoopAnalysisPass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FUALoopAnalysisPass)
+
+  llvm::StringRef getArgument() const final { return "fua-loop-analysis"; }
+  llvm::StringRef getDescription() const final {
+    return "Run intraprocedural HLFIR loop & whole-array analysis and emit op2map.catalog";
+  }
+
+  void getDependentDialects(mlir::DialectRegistry &registry) const override {
+    registry.insert<mlir::op2map::OP2MapDialect>();
+  }
+
+  void runOnOperation() override {
+    mlir::ModuleOp module = getOperation();
+    mlir::OpBuilder builder(&getContext());
+    builder.setInsertionPointToEnd(module.getBody());
+
+    auto catalog = mlir::op2map::CatalogOp::create(
+        builder, module.getLoc(), builder.getStringAttr("single_tu"));
+    catalog.getBody().emplaceBlock();
+    mlir::OpBuilder catBuilder =
+        mlir::OpBuilder::atBlockEnd(&catalog.getBody().front());
+
+    std::unordered_set<std::string> emittedSets;
+
+    for (mlir::func::FuncOp fn : module.getOps<mlir::func::FuncOp>()) {
+      if (fn.isDeclaration())
+        continue;
+      FunctionInventory inv = buildFunctionInventory(fn);
+      auto loops = analyzeFunctionLoops(inv);
+      for (const auto &lp : loops) {
+        std::optional<mlir::FlatSymbolRefAttr> iterSetRef;
+        if (!lp.inferredExtentName.empty()) {
+          std::string setSym = "set_" + lp.inferredExtentName;
+          std::replace_if(
+              setSym.begin(), setSym.end(),
+              [](char c) { return !std::isalnum(static_cast<unsigned char>(c)) && c != '_'; },
+              '_');
+          if (emittedSets.insert(setSym).second) {
+            mlir::op2map::SetOp::create(
+                catBuilder, module.getLoc(), catBuilder.getStringAttr(setSym),
+                catBuilder.getStringAttr(lp.inferredExtentName),
+                mlir::FlatSymbolRefAttr(), mlir::StringAttr(),
+                catBuilder.getBoolAttr(false),
+                catBuilder.getStringAttr("inferred_local"),
+                catBuilder.getStringAttr("loop_bound"));
+          }
+          iterSetRef = mlir::FlatSymbolRefAttr::get(&getContext(), setSym);
+        }
+
+        llvm::SmallVector<mlir::Attribute> accAttrs;
+        for (const auto &a : lp.accesses) {
+          llvm::SmallVector<mlir::Attribute> mapChainAttrs;
+          for (const auto &m : a.mapChainNames)
+            mapChainAttrs.push_back(catBuilder.getStringAttr(m));
+          llvm::SmallVector<mlir::Attribute> colAttrs;
+          for (int64_t c : a.mapCols)
+            colAttrs.push_back(catBuilder.getI64IntegerAttr(c));
+          llvm::SmallVector<mlir::Attribute> calleeAttrs;
+          for (const auto &c : a.calleePath)
+            calleeAttrs.push_back(catBuilder.getStringAttr(c));
+
+          accAttrs.push_back(mlir::op2map::AccessAttr::get(
+              &getContext(), catBuilder.getStringAttr(a.targetName),
+              catBuilder.getStringAttr(a.targetKind), a.mode,
+              a.indirectionDepth, catBuilder.getArrayAttr(mapChainAttrs),
+              catBuilder.getArrayAttr(colAttrs),
+              catBuilder.getStringAttr(a.componentSelector),
+              catBuilder.getArrayAttr(calleeAttrs)));
+        }
+
+        llvm::SmallVector<mlir::Attribute> issAttrs;
+        for (const auto &iss : lp.issues) {
+          issAttrs.push_back(mlir::op2map::IssueAttr::get(
+              &getContext(), catBuilder.getStringAttr(iss.code),
+              catBuilder.getStringAttr(severityToString(iss.severity)),
+              catBuilder.getStringAttr(iss.detail),
+              catBuilder.getStringAttr(iss.opKind)));
+        }
+
+        auto cls = lp.classification;
+        if (cls == mlir::op2map::LoopClassification::op2_conformant &&
+            !iterSetRef.has_value()) {
+          // Ensure verifier invariant holds in single-TU pass without global set inference.
+          std::string fallbackSet = "set_implicit";
+          if (emittedSets.insert(fallbackSet).second) {
+            mlir::op2map::SetOp::create(
+                catBuilder, module.getLoc(), catBuilder.getStringAttr(fallbackSet),
+                catBuilder.getStringAttr("implicit"), mlir::FlatSymbolRefAttr(),
+                mlir::StringAttr(), catBuilder.getBoolAttr(false),
+                catBuilder.getStringAttr("low"),
+                catBuilder.getStringAttr("whole_array"));
+          }
+          iterSetRef = mlir::FlatSymbolRefAttr::get(&getContext(), fallbackSet);
+        }
+
+        mlir::op2map::LoopOp::create(
+            catBuilder, module.getLoc(), catBuilder.getStringAttr(lp.loopId),
+            catBuilder.getStringAttr(lp.enclosingFuncDisplay),
+            catBuilder.getStringAttr(lp.callContext),
+            catBuilder.getStringAttr(lp.loopKind),
+            mlir::op2map::LoopClassificationAttr::get(&getContext(), cls),
+            iterSetRef.value_or(mlir::FlatSymbolRefAttr()),
+            catBuilder.getStringAttr(lp.boundExprStr),
+            catBuilder.getArrayAttr(accAttrs),
+            catBuilder.getArrayAttr(issAttrs),
+            catBuilder.getStringAttr(lp.sourceLoc));
+      }
+    }
+  }
+};
+
+} // namespace
+
+void registerFUALoopAnalysisPass() {
+  mlir::PassRegistration<FUALoopAnalysisPass>();
+}
+
+} // namespace fua

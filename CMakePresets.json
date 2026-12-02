@@ -1,0 +1,91 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Default Release (Auto-discover LLVM/Flang)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "ubuntu-apt-llvm23",
+      "displayName": "Ubuntu/Debian apt.llvm.org LLVM 23",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "/usr/lib/llvm-23/bin/clang",
+        "CMAKE_CXX_COMPILER": "/usr/lib/llvm-23/bin/clang++",
+        "FUA_LLVM_PREFIX": "/usr/lib/llvm-23"
+      }
+    },
+    {
+      "name": "local-llvm",
+      "displayName": "Local Source-Built LLVM (third_party/llvm-install)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "FUA_LLVM_PREFIX": "${sourceDir}/third_party/llvm-install"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "RelWithDebInfo (Development)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default"
+    },
+    {
+      "name": "ubuntu-apt-llvm23",
+      "configurePreset": "ubuntu-apt-llvm23"
+    },
+    {
+      "name": "local-llvm",
+      "configurePreset": "local-llvm"
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ubuntu-apt-llvm23",
+      "configurePreset": "ubuntu-apt-llvm23",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "local-llvm",
+      "configurePreset": "local-llvm",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

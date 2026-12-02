@@ -1,0 +1,31 @@
+# Build & staging directories
+build/
+build-*/
+install-staging/
+third_party/
+out/
+
+# Editor / IDE / clangd
+.vscode/
+.idea/
+.cache/
+.clangd
+compile_commands.json
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv*/
+
+# Generated Fortran / MLIR / container artifacts
+*.mod
+*.hlfir.mlir
+*.op2map.mlir
+*.umesh.mlir
+*.anon.mlir
+*.sif
+*.tar.zst
+Testing/

@@ -1,0 +1,492 @@
+//===- Anonymizer.cpp - Structural MLIR/HLFIR alpha-renaming & scrubbing --===//
+
+#include "FUA/Dialect/Dialects.h"
+#include "FUA/Redaction/Redaction.h"
+
+#include "flang/Optimizer/Dialect/FIRAttr.h"
+#include "flang/Optimizer/Dialect/FIROps.h"
+#include "flang/Optimizer/Dialect/FIRType.h"
+#include "flang/Optimizer/HLFIR/HLFIROps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/AttrTypeSubElements.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Pass/Pass.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+namespace fua {
+
+namespace {
+
+bool isStandardRuntimeSymbol(llvm::StringRef sym) {
+  return sym.starts_with("_Fortran") || sym.starts_with("llvm.") ||
+         sym.starts_with("malloc") || sym.starts_with("free");
+}
+
+bool isStructuralSmallInt(int64_t v) {
+  switch (v) {
+  case -1:
+  case 0:
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+  case 6:
+  case 8:
+    return true;
+  default:
+    return false;
+  }
+}
+
+std::string padId(const char *prefix, size_t idx) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%s_%04zu", prefix, idx);
+  return std::string(buf);
+}
+
+class ModuleAnonymizer {
+public:
+  ModuleAnonymizer(mlir::MLIRContext *ctx, const AnonymizeOptions &opts)
+      : ctx_(ctx), opts_(opts) {}
+
+  void run(mlir::ModuleOp mod) {
+    // 1. Strip identifying module-level attributes (paths, ident, etc.).
+    if (opts_.stripModuleMetadata) {
+      llvm::SmallVector<mlir::StringAttr> toRemove;
+      for (mlir::NamedAttribute na : mod->getAttrs()) {
+        llvm::StringRef k = na.getName().getValue();
+        if (k == "llvm.ident" || k == "fir.kindmap" || k == "sym_name" ||
+            k.starts_with("dlti."))
+          toRemove.push_back(na.getName());
+      }
+      for (auto k : toRemove)
+        mod->removeAttr(k);
+    }
+
+    // 2. Build deterministic symbol renaming table for top-level symbols.
+    for (mlir::Operation &op : mod.getBody()->getOperations()) {
+      auto symAttr =
+          op.getAttrOfType<mlir::StringAttr>(mlir::SymbolTable::getSymbolAttrName());
+      if (!symAttr)
+        continue;
+      std::string orig = symAttr.getValue().str();
+      if (isStandardRuntimeSymbol(orig))
+        continue;
+      if (llvm::isa<mlir::func::FuncOp>(&op)) {
+        auto fn = llvm::cast<mlir::func::FuncOp>(&op);
+        mapSymbol(orig, fn.isDeclaration() ? "ext" : "fn");
+      } else if (llvm::isa<fir::GlobalOp>(&op)) {
+        if (llvm::StringRef(orig).starts_with("_QQclX"))
+          mapSymbol(orig, "str");
+        else
+          mapSymbol(orig, "glb");
+      } else {
+        mapSymbol(orig, "sym");
+      }
+    }
+
+    // Also catch any referenced external symbols inside ops not declared at top level.
+    mod.walk([&](mlir::Operation *op) {
+      if (auto call = llvm::dyn_cast<fir::CallOp>(op)) {
+        if (auto sym = call.getCalleeAttr()) {
+          std::string s = sym.getRootReference().str();
+          if (!isStandardRuntimeSymbol(s))
+            mapSymbol(s, "ext");
+        }
+      } else if (auto fcall = llvm::dyn_cast<mlir::func::CallOp>(op)) {
+        std::string s = fcall.getCallee().str();
+        if (!isStandardRuntimeSymbol(s))
+          mapSymbol(s, "ext");
+      } else if (auto ao = llvm::dyn_cast<fir::AddrOfOp>(op)) {
+        std::string s = ao.getSymbol().getRootReference().str();
+        if (!isStandardRuntimeSymbol(s))
+          mapSymbol(s, llvm::StringRef(s).starts_with("_QQclX") ? "str" : "glb");
+      }
+    });
+
+    // 3. Collect all RecordTypes and build deep anonymized RecordTypes + field name map.
+    //    Use AttrTypeReplacer so EVERY nested type (inside boxes, arrays, refs, func types,
+    //    block arguments, attributes) is rewritten consistently!
+    mlir::AttrTypeReplacer replacer;
+
+    replacer.addReplacement([&](fir::RecordType recTy) -> mlir::Type {
+      return anonymizeRecordType(recTy, replacer);
+    });
+
+    replacer.addReplacement([&](mlir::FlatSymbolRefAttr symRef) -> mlir::Attribute {
+      std::string orig = symRef.getValue().str();
+      if (isStandardRuntimeSymbol(orig))
+        return symRef;
+      auto it = symMap_.find(orig);
+      if (it != symMap_.end())
+        return mlir::FlatSymbolRefAttr::get(ctx_, it->second);
+      return symRef;
+    });
+
+    replacer.addReplacement([&](mlir::SymbolRefAttr symRef) -> mlir::Attribute {
+      std::string orig = symRef.getRootReference().str();
+      if (isStandardRuntimeSymbol(orig))
+        return symRef;
+      auto it = symMap_.find(orig);
+      if (it != symMap_.end())
+        return mlir::SymbolRefAttr::get(ctx_, it->second,
+                                        symRef.getNestedReferences());
+      return symRef;
+    });
+
+    // Record original RecordType names on hlfir.designate memrefs BEFORE replacing types
+    // so we can update hlfir.designate `component` strings accurately!
+    std::unordered_map<mlir::Operation *, std::pair<std::string, std::string>>
+        designateCompOrigins;
+    mod.walk([&](hlfir::DesignateOp des) {
+      if (auto comp = des.getComponent()) {
+        auto memTyInfo = inspectFortranType(des.getMemref().getType());
+        if (memTyInfo.isDerivedType) {
+          designateCompOrigins[des.getOperation()] = {
+              memTyInfo.derivedTypeName, comp->getValue().str()};
+        }
+      }
+    });
+
+    // Apply deep type & symbol-ref replacement across the entire module!
+    replacer.recursivelyReplaceElementsIn(mod, /*replaceAttrs=*/true,
+                                          /*replaceLocs=*/false,
+                                          /*replaceTypes=*/true);
+
+    // 4. Rename op-level names, locations, attributes, string globals, and numeric constants.
+    size_t lineCounter = 1;
+    mod->setLoc(mlir::FileLineColLoc::get(ctx_, "unit_0001", 0, 0));
+
+    mod.walk([&](mlir::Operation *op) {
+      if (op == mod.getOperation())
+        return;
+
+      // Scrub location -> synthetic unit_0001:N:1
+      op->setLoc(mlir::FileLineColLoc::get(ctx_, "unit_0001", lineCounter++, 1));
+
+      // Rename top-level symbol definition name
+      if (auto symAttr =
+              op->getAttrOfType<mlir::StringAttr>(mlir::SymbolTable::getSymbolAttrName())) {
+        std::string orig = symAttr.getValue().str();
+        if (auto it = symMap_.find(orig); it != symMap_.end())
+          op->setAttr(mlir::SymbolTable::getSymbolAttrName(),
+                      mlir::StringAttr::get(ctx_, it->second));
+      }
+
+      // Rename func arg attributes (`fir.bindc_name`) & arg locs
+      if (auto fn = llvm::dyn_cast<mlir::func::FuncOp>(op)) {
+        for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+          if (fn.getArgAttr(i, "fir.bindc_name")) {
+            fn.setArgAttr(i, "fir.bindc_name",
+                          mlir::StringAttr::get(ctx_, mapVarName(
+                              fn.getArgAttrOfType<mlir::StringAttr>(i, "fir.bindc_name")
+                                  .getValue())));
+          }
+          if (!fn.isDeclaration())
+            fn.getArgument(i).setLoc(
+                mlir::FileLineColLoc::get(ctx_, "unit_0001", 1, i + 1));
+        }
+        // Strip discardable source-name attrs on func
+        fn->removeAttr("fir.internal_name");
+      }
+
+      // Rename hlfir.declare uniq_name
+      if (auto decl = llvm::dyn_cast<hlfir::DeclareOp>(op)) {
+        std::string anonVar = mapVarName(decl.getUniqName());
+        decl.setUniqNameAttr(mlir::StringAttr::get(ctx_, anonVar));
+      }
+
+      // Rename fir.alloca / fir.allocmem bindc_name & uniq_name
+      if (auto alloca = llvm::dyn_cast<fir::AllocaOp>(op)) {
+        if (auto bn = alloca.getBindcName())
+          alloca.setBindcNameAttr(mlir::StringAttr::get(ctx_, mapVarName(*bn)));
+        if (auto un = alloca.getUniqName())
+          alloca.setUniqNameAttr(mlir::StringAttr::get(ctx_, mapVarName(*un)));
+      }
+      if (auto allocm = llvm::dyn_cast<fir::AllocMemOp>(op)) {
+        if (auto bn = allocm.getBindcName())
+          allocm.setBindcNameAttr(mlir::StringAttr::get(ctx_, mapVarName(*bn)));
+        if (auto un = allocm.getUniqName()) {
+          if (!un->starts_with(".tmp"))
+            allocm.setUniqNameAttr(mlir::StringAttr::get(ctx_, mapVarName(*un)));
+        }
+      }
+
+      // Update hlfir.designate `component` attr to match anonymized RecordType field name!
+      if (auto des = llvm::dyn_cast<hlfir::DesignateOp>(op)) {
+        auto it = designateCompOrigins.find(op);
+        if (it != designateCompOrigins.end()) {
+          std::string key = it->second.first + "::" + it->second.second;
+          auto fIt = fieldNameMap_.find(key);
+          if (fIt != fieldNameMap_.end())
+            des.setComponentAttr(mlir::StringAttr::get(ctx_, fIt->second));
+          else
+            des.setComponentAttr(
+                mlir::StringAttr::get(ctx_, mapVarName(it->second.second)));
+        }
+      }
+
+      // Scrub fir.global string/array initializers
+      if (auto g = llvm::dyn_cast<fir::GlobalOp>(op)) {
+        if (opts_.scrubStringLiterals) {
+          if (auto initVal = g.getInitVal()) {
+            if (auto strAttr = llvm::dyn_cast<mlir::StringAttr>(*initVal)) {
+              std::string scrubbed(strAttr.getValue().size(), 'X');
+              g.setInitValAttr(mlir::StringAttr::get(ctx_, scrubbed));
+            }
+          }
+        }
+      }
+
+      // Scrub fir.string_lit ops
+      if (auto slit = llvm::dyn_cast<fir::StringLitOp>(op)) {
+        if (opts_.scrubStringLiterals) {
+          if (auto strAttr = llvm::dyn_cast<mlir::StringAttr>(slit.getValue())) {
+            std::string scrubbed(strAttr.getValue().size(), 'X');
+            slit->setAttr("value", mlir::StringAttr::get(ctx_, scrubbed));
+          }
+        }
+      }
+
+      // Scrub floating-point & non-structural integer constants!
+      if (auto cst = llvm::dyn_cast<mlir::arith::ConstantOp>(op)) {
+        mlir::Attribute val = cst.getValue();
+        if (opts_.scrubFloatConstants) {
+          if (auto fp = llvm::dyn_cast<mlir::FloatAttr>(val)) {
+            double d = fp.getValueAsDouble();
+            double canon = (d == 0.0) ? 0.0 : (d > 0.0 ? 1.0 : -1.0);
+            cst.setValueAttr(mlir::FloatAttr::get(fp.getType(), canon));
+          }
+        }
+        if (opts_.scrubLargeIntConstants) {
+          if (auto ia = llvm::dyn_cast<mlir::IntegerAttr>(val)) {
+            mlir::Type ity = ia.getType();
+            if (!ity.isInteger(1)) {
+              int64_t v = ia.getInt();
+              if (!isStructuralSmallInt(v)) {
+                int64_t canon = v > 0 ? 100 : -100;
+                cst.setValueAttr(mlir::IntegerAttr::get(ity, canon));
+              }
+            }
+          }
+        }
+      }
+    });
+  }
+
+private:
+  std::string mapSymbol(const std::string &orig, const char *prefix) {
+    auto it = symMap_.find(orig);
+    if (it != symMap_.end())
+      return it->second;
+    std::string mapped = padId(prefix, ++symCounter_);
+    symMap_[orig] = mapped;
+    return mapped;
+  }
+
+  std::string mapVarName(llvm::StringRef orig) {
+    std::string k = orig.str();
+    auto it = varMap_.find(k);
+    if (it != varMap_.end())
+      return it->second;
+    std::string mapped = padId("v", ++varCounter_);
+    varMap_[k] = mapped;
+    return mapped;
+  }
+
+  fir::RecordType anonymizeRecordType(fir::RecordType origRec,
+                                      mlir::AttrTypeReplacer &replacer) {
+    std::string origName = origRec.getName().str();
+    if (auto it = recMap_.find(origName); it != recMap_.end())
+      return it->second;
+
+    std::string anonName = padId("T", ++recCounter_);
+    fir::RecordType anonRec = fir::RecordType::get(ctx_, anonName);
+    // Insert into map BEFORE recursing to handle self-recursive types safely!
+    recMap_[origName] = anonRec;
+
+    if (origRec.isFinalized()) {
+      fir::RecordType::TypeVector anonLenParams;
+      size_t lpIdx = 0;
+      for (const auto &[lpName, lpTy] : origRec.getLenParamList()) {
+        std::string an = "lp" + std::to_string(lpIdx++);
+        fieldNameMap_[origName + "::" + lpName] = an;
+        anonLenParams.emplace_back(an, replacer.replace(lpTy));
+      }
+      fir::RecordType::TypeVector anonFields;
+      size_t fIdx = 0;
+      for (const auto &[fName, fTy] : origRec.getTypeList()) {
+        std::string an = "f" + std::to_string(fIdx++);
+        fieldNameMap_[origName + "::" + fName] = an;
+        anonFields.emplace_back(an, replacer.replace(fTy));
+      }
+      if (!anonRec.isFinalized()) {
+        if (origRec.isPacked())
+          anonRec.pack(true);
+        if (origRec.isSequence())
+          anonRec.setSequence(true);
+        anonRec.finalize(anonLenParams, anonFields);
+      }
+    }
+    return anonRec;
+  }
+
+  mlir::MLIRContext *ctx_;
+  AnonymizeOptions opts_;
+  size_t symCounter_ = 0;
+  size_t varCounter_ = 0;
+  size_t recCounter_ = 0;
+  std::unordered_map<std::string, std::string> symMap_;
+  std::unordered_map<std::string, std::string> varMap_;
+  std::unordered_map<std::string, fir::RecordType> recMap_;
+  std::unordered_map<std::string, std::string> fieldNameMap_;
+};
+
+} // namespace
+
+void anonymizeModuleInPlace(mlir::ModuleOp mod, const AnonymizeOptions &opts) {
+  ModuleAnonymizer anon(mod.getContext(), opts);
+  anon.run(mod);
+}
+
+mlir::OwningOpRef<mlir::ModuleOp>
+extractMinimalAnonymizedReproducer(mlir::func::FuncOp targetFn,
+                                   const WholeProgram &wp,
+                                   mlir::MLIRContext &anonCtx,
+                                   const AnonymizeOptions &opts) {
+  // Clone targetFn + minimal declaration stubs into a fresh ModuleOp on targetFn's context,
+  // then anonymize in place! (Using targetFn's context avoids cross-context re-parse overhead
+  // and guarantees identical dialect/type fidelity.)
+  mlir::MLIRContext *ctx = targetFn.getContext();
+  mlir::Location unkLoc = mlir::UnknownLoc::get(ctx);
+  mlir::OwningOpRef<mlir::ModuleOp> repro(mlir::ModuleOp::create(unkLoc));
+  mlir::OpBuilder b = mlir::OpBuilder::atBlockEnd(repro->getBody());
+
+  // Collect all symbols referenced inside targetFn
+  std::set<std::string> referencedFuncs;
+  std::set<std::string> referencedGlobals;
+  std::unordered_map<std::string, mlir::FunctionType> callSigHints;
+  std::unordered_map<std::string, mlir::Type> globalTyHints;
+
+  targetFn.walk([&](mlir::Operation *op) {
+    if (auto call = llvm::dyn_cast<fir::CallOp>(op)) {
+      if (auto sym = call.getCalleeAttr()) {
+        std::string s = sym.getRootReference().str();
+        if (s != targetFn.getSymName()) {
+          referencedFuncs.insert(s);
+          callSigHints[s] = mlir::FunctionType::get(
+              ctx, call.getArgs().getTypes(), call.getResultTypes());
+        }
+      }
+    } else if (auto fcall = llvm::dyn_cast<mlir::func::CallOp>(op)) {
+      std::string s = fcall.getCallee().str();
+      if (s != targetFn.getSymName()) {
+        referencedFuncs.insert(s);
+        callSigHints[s] = mlir::FunctionType::get(
+            ctx, fcall.getOperands().getTypes(), fcall.getResultTypes());
+      }
+    } else if (auto ao = llvm::dyn_cast<fir::AddrOfOp>(op)) {
+      std::string s = ao.getSymbol().getRootReference().str();
+      mlir::Type resTy = ao.getType();
+      if (auto refTy = llvm::dyn_cast<fir::ReferenceType>(resTy))
+        resTy = refTy.getEleTy();
+      if (llvm::isa<mlir::FunctionType>(resTy)) {
+        referencedFuncs.insert(s);
+        callSigHints[s] = llvm::cast<mlir::FunctionType>(resTy);
+      } else {
+        referencedGlobals.insert(s);
+        globalTyHints[s] = resTy;
+      }
+    }
+  });
+
+  // Clone the target function
+  repro->push_back(targetFn.clone());
+
+  // Emit minimal private declarations for referenced callees
+  for (const std::string &fsym : referencedFuncs) {
+    mlir::FunctionType fty;
+    if (auto it = wp.funcBySymbol.find(fsym); it != wp.funcBySymbol.end()) {
+      fty = it->second->funcOp.getFunctionType();
+    } else if (auto hit = callSigHints.find(fsym); hit != callSigHints.end()) {
+      fty = hit->second;
+    } else {
+      continue;
+    }
+    auto decl = mlir::func::FuncOp::create(b, unkLoc, fsym, fty);
+    decl.setPrivate();
+  }
+
+  // Emit minimal declaration-only globals for referenced globals
+  for (const std::string &gsym : referencedGlobals) {
+    mlir::Type gty;
+    bool isConst = false;
+    if (auto it = wp.globalBySymbol.find(gsym); it != wp.globalBySymbol.end()) {
+      fir::GlobalOp origG = it->second;
+      gty = origG.getType();
+      isConst = origG.getConstant().has_value();
+    } else if (auto hit = globalTyHints.find(gsym); hit != globalTyHints.end()) {
+      gty = hit->second;
+    } else {
+      continue;
+    }
+    fir::GlobalOp::create(b, unkLoc, gsym, isConst, /*isTarget=*/false, gty,
+                          mlir::Attribute(), mlir::StringAttr(),
+                          mlir::ArrayRef<mlir::NamedAttribute>{});
+  }
+
+  // Move into isolated `anonCtx` via in-memory print/parse so fir::RecordType
+  // definitions (`T_0001`, ...) are 100% isolated per reproducer!
+  std::string rawSlice;
+  {
+    llvm::raw_string_ostream ros(rawSlice);
+    repro->print(ros);
+  }
+  auto isolatedMod =
+      mlir::parseSourceString<mlir::ModuleOp>(rawSlice, &anonCtx);
+  if (isolatedMod) {
+    anonymizeModuleInPlace(*isolatedMod, opts);
+    return isolatedMod;
+  }
+
+  anonymizeModuleInPlace(*repro, opts);
+  return repro;
+}
+
+//===----------------------------------------------------------------------===//
+// Standalone MLIR Pass `--fua-anonymize` for fua-opt Lit tests
+//===----------------------------------------------------------------------===//
+
+namespace {
+struct FUAAnonymizePass
+    : public mlir::PassWrapper<FUAAnonymizePass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FUAAnonymizePass)
+
+  llvm::StringRef getArgument() const final { return "fua-anonymize"; }
+  llvm::StringRef getDescription() const final {
+    return "Alpha-rename and scrub all proprietary identifiers, paths, strings, and constants";
+  }
+
+  void runOnOperation() override { anonymizeModuleInPlace(getOperation()); }
+};
+} // namespace
+
+void registerFUAAnonymizePass() {
+  mlir::PassRegistration<FUAAnonymizePass>();
+}
+
+} // namespace fua

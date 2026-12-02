@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1
+# Source-built container for enterprise RHEL/Rocky Linux 9 environments where
+# LLVM/MLIR/Flang is compiled from upstream source (useful as a reference or
+# for building portable images matching RHEL 9 HPC glibc).
+#
+# Build:
+#   docker build -f containers/Dockerfile.source -t umesh-analysis:rocky9 .
+
+ARG LLVM_TAG=llvmorg-23.1.6
+
+FROM rockylinux:9 AS builder
+ARG LLVM_TAG
+
+RUN dnf install -y epel-release dnf-plugins-core \
+ && dnf config-manager --set-enabled crb \
+ && dnf install -y \
+      cmake ninja-build python3 git curl which diffutils \
+      zlib-devel libxml2-devel libzstd-devel \
+      gcc-toolset-13 gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils \
+ && dnf clean all
+
+WORKDIR /src
+COPY . /src
+
+RUN source /opt/rh/gcc-toolset-13/enable \
+ && bash /src/scripts/install-llvm-flang.sh \
+      --llvm-tag "${LLVM_TAG}" \
+      --prefix /opt/llvm-flang \
+      --build-dir /tmp/llvm-build \
+      --clean-build \
+ && cmake -S /src -B /tmp/fua-build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DFUA_LLVM_PREFIX=/opt/llvm-flang \
+      -DCMAKE_INSTALL_PREFIX=/opt/umesh-analysis \
+ && cmake --build /tmp/fua-build -j "$(nproc)" \
+ && ctest --test-dir /tmp/fua-build --output-on-failure \
+ && cmake --install /tmp/fua-build \
+ && rm -rf /tmp/fua-build /src/third_party
+
+FROM rockylinux:9 AS runtime
+RUN dnf install -y python3 libstdc++ zlib libzstd libxml2 && dnf clean all
+
+COPY --from=builder /opt/umesh-analysis /opt/umesh-analysis
+COPY --from=builder /opt/llvm-flang/bin/flang /opt/llvm-flang/bin/flang
+COPY --from=builder /opt/llvm-flang/include/flang /opt/llvm-flang/include/flang
+COPY --from=builder /opt/llvm-flang/lib /opt/llvm-flang/lib
+
+ENV FUA_LLVM_PREFIX=/opt/llvm-flang
+ENV PATH="/opt/umesh-analysis/bin:/opt/llvm-flang/bin:${PATH}"
+ENV LD_LIBRARY_PATH="/opt/llvm-flang/lib"
+
+WORKDIR /work
+CMD ["fua-analyze", "--help"]

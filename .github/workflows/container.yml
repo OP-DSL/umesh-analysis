@@ -1,0 +1,72 @@
+name: Container Image (GHCR)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    name: Build & Verify Runtime Container
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Build local image for verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: umesh-analysis:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test fua-extract + fua-analyze inside container
+        run: |
+          mkdir -p /tmp/ci-container-out
+          docker run --rm \
+            -v "${PWD}/tests/fixtures:/work/src:ro" \
+            -v "/tmp/ci-container-out:/work/out" \
+            umesh-analysis:ci-test bash -c '
+              set -euo pipefail
+              fua-extract scan /work/src --out-dir /work/out/extract --project-name ContainerSmoke
+              fua-analyze --manifest /work/out/extract/project.fua.json \
+                --out-dir /work/out/report \
+                --emit-reports --emit-op2map --emit-umesh \
+                --emit-llm-diagnostics --verify-redaction
+            '
+
+      - name: Push verified image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha

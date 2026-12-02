@@ -1,0 +1,54 @@
+Bootstrap: docker
+From: ubuntu:24.04
+
+%labels
+    Author OP-DSL
+    Version 0.1.0
+    Description OP-DSL umesh-analysis (Fortran unstructured-mesh OP2 analyzer + Flang 23)
+
+%help
+    Apptainer / Singularity container for OP-DSL/umesh-analysis.
+
+    Build locally (requires fakeroot or root):
+      apptainer build --fakeroot umesh-analysis.sif containers/apptainer.def
+
+    Or pull directly from GitHub Container Registry (no build needed):
+      apptainer pull umesh-analysis.sif docker://ghcr.io/op-dsl/umesh-analysis:latest
+
+    Run on an air-gapped HPC cluster (read-only source mount):
+      apptainer exec --bind /path/to/fortran_src:/work/src:ro,/path/to/out:/work/out \
+        umesh-analysis.sif fua-extract scan /work/src --out-dir /work/out/extract --project-name App
+      apptainer exec --bind /path/to/out:/work/out \
+        umesh-analysis.sif fua-analyze --manifest /work/out/extract/project.fua.json \
+        --out-dir /work/out/report --emit-reports --emit-op2map --emit-umesh \
+        --emit-llm-diagnostics --verify-redaction
+
+%files
+    . /opt/src/umesh-analysis
+
+%post
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    LLVM_MAJOR=23
+
+    bash /opt/src/umesh-analysis/scripts/install-deps-ubuntu.sh --llvm-major "${LLVM_MAJOR}"
+
+    cmake -S /opt/src/umesh-analysis -B /tmp/fua-build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER="/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" \
+      -DCMAKE_CXX_COMPILER="/usr/lib/llvm-${LLVM_MAJOR}/bin/clang++" \
+      -DFUA_LLVM_PREFIX="/usr/lib/llvm-${LLVM_MAJOR}" \
+      -DCMAKE_INSTALL_PREFIX=/opt/umesh-analysis
+    cmake --build /tmp/fua-build -j "$(nproc)"
+    ctest --test-dir /tmp/fua-build --output-on-failure
+    cmake --install /tmp/fua-build
+
+    rm -rf /tmp/fua-build /opt/src/umesh-analysis /var/lib/apt/lists/*
+
+%environment
+    export FUA_LLVM_PREFIX=/usr/lib/llvm-23
+    export PATH="/opt/umesh-analysis/bin:/usr/lib/llvm-23/bin:${PATH}"
+    export LD_LIBRARY_PATH="/usr/lib/llvm-23/lib:${LD_LIBRARY_PATH:-}"
+
+%runscript
+    exec fua-analyze "$@"

@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test-ubuntu:
+    name: Build & Test (Ubuntu 24.04 + apt.llvm.org LLVM 23)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM/MLIR/Clang/Flang 23 dependencies
+        run: bash scripts/install-deps-ubuntu.sh --llvm-major 23
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=/usr/lib/llvm-23/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/lib/llvm-23/bin/clang++ \
+            -DFUA_LLVM_PREFIX=/usr/lib/llvm-23 \
+            -DCMAKE_INSTALL_PREFIX="${PWD}/install-staging"
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Run CTest (Lit + Interprocedural + Fortran E2E)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify CMake install layout
+        run: |
+          cmake --install build
+          install-staging/bin/fua-analyze --help >/dev/null
+          install-staging/bin/fua-opt --help >/dev/null
+          install-staging/bin/fua-extract --help >/dev/null
+
+  scripts-and-python-lint:
+    name: Lint Scripts & Python Extraction Driver
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax-check Python tools and tests
+        run: |
+          python3 -m py_compile \
+            tools/fua-extract/dep_graph.py \
+            tools/fua-extract/stub_generator.py \
+            tools/fua-extract/fc_wrapper.py \
+            tools/fua-extract/fua_extract.py \
+            tests/run_filecheck.py \
+            tests/integration/run_interproc_e2e.py \
+            tests/integration/run_fortran_smoke.py \
+            tests/integration/verify_bookleaf.py
+
+      - name: Syntax-check and shellcheck bootstrap scripts
+        run: |
+          for s in scripts/*.sh tools/fua-extract/fua-extract; do
+            bash -n "$s"
+          done
+          shellcheck -S warning scripts/*.sh tools/fua-extract/fua-extract

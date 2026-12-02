@@ -1,0 +1,65 @@
+name: Build LLVM/Flang From Source
+
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_tag:
+        description: "Upstream llvm-project git tag to build"
+        required: true
+        default: "llvmorg-23.1.6"
+        type: string
+      upload_toolchain_artifact:
+        description: "Upload compressed LLVM/MLIR/Flang install tarball as workflow artifact"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  source-bootstrap:
+    name: Source Bootstrap (${{ inputs.llvm_tag }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space on GitHub-hosted runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build prerequisites
+        run: bash scripts/install-system-deps.sh
+
+      - name: Build minimal LLVM + MLIR + Clang + Flang from source
+        run: |
+          bash scripts/install-llvm-flang.sh \
+            --llvm-tag "${{ inputs.llvm_tag }}" \
+            --prefix "${PWD}/third_party/llvm-install" \
+            --build-dir "${PWD}/third_party/llvm-build" \
+            --jobs "$(nproc)" \
+            --link-jobs 1 \
+            --use-lld \
+            --clean-build
+
+      - name: Build and test umesh-analysis against source-built LLVM
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFUA_LLVM_PREFIX="${PWD}/third_party/llvm-install"
+          cmake --build build -j "$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Package LLVM/MLIR/Flang toolchain tarball (optional)
+        if: ${{ inputs.upload_toolchain_artifact }}
+        run: |
+          tar -I 'zstd -T0 -6' -cf "llvm-flang-${{ inputs.llvm_tag }}-linux-x86_64.tar.zst" \
+            -C "${PWD}/third_party" llvm-install
+
+      - name: Upload toolchain artifact (optional)
+        if: ${{ inputs.upload_toolchain_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: llvm-flang-${{ inputs.llvm_tag }}-linux-x86_64
+          path: llvm-flang-${{ inputs.llvm_tag }}-linux-x86_64.tar.zst
+          retention-days: 14

@@ -1,0 +1,87 @@
+# Test configuration for C++ unit tests and MLIR FileCheck tests.
+
+if(FUA_FILECHECK_EXECUTABLE)
+  add_test(
+    NAME lit_op2map_roundtrip
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/op2map_roundtrip.mlir"
+  )
+
+  add_test(
+    NAME lit_direct_and_indirect_op2
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-loop-analysis
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/direct_and_indirect_op2.mlir"
+  )
+
+  add_test(
+    NAME lit_non_op2_and_near_miss
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-loop-analysis
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/non_op2_and_near_miss.mlir"
+  )
+
+  add_test(
+    NAME lit_argmin_and_whole_array
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-loop-analysis
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/argmin_and_whole_array.mlir"
+  )
+
+  add_test(
+    NAME lit_redaction_zero_leak
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-anonymize
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/redaction_zero_leak.mlir"
+  )
+
+  add_test(
+    NAME lit_redaction_preserves_diagnostic
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-anonymize
+      --tool-arg=--fua-loop-analysis
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/redaction_preserves_diag.mlir"
+  )
+endif()
+
+add_test(
+  NAME e2e_interproc_and_redaction
+  COMMAND ${FUA_PYTHON_EXECUTABLE}
+    "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_interproc_e2e.py"
+    --fua-analyze "$<TARGET_FILE:fua-analyze>"
+    --fua-opt "$<TARGET_FILE:fua-opt>"
+    --input "${CMAKE_CURRENT_SOURCE_DIR}/integration/interproc_end2end.mlir"
+)
+
+if(FUA_FLANG_EXECUTABLE)
+  get_filename_component(_fua_flang_bin_dir "${FUA_FLANG_EXECUTABLE}" DIRECTORY)
+  get_filename_component(_fua_flang_root "${_fua_flang_bin_dir}" DIRECTORY)
+  add_test(
+    NAME e2e_fortran_smoke
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_fortran_smoke.py"
+      --fua-extract "${CMAKE_SOURCE_DIR}/tools/fua-extract/fua_extract.py"
+      --fua-analyze "$<TARGET_FILE:fua-analyze>"
+      --fua-opt "$<TARGET_FILE:fua-opt>"
+      --fixture-dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      --flang-root "${_fua_flang_root}"
+  )
+endif()

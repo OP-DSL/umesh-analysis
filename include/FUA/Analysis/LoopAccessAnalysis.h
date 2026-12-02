@@ -1,0 +1,125 @@
+//===- LoopAccessAnalysis.h - Intraprocedural HLFIR loop & array analysis -*- C++ -*-===//
+
+#ifndef FUA_ANALYSIS_LOOPACCESSANALYSIS_H
+#define FUA_ANALYSIS_LOOPACCESSANALYSIS_H
+
+#include "FUA/Analysis/DiagnosticCodes.h"
+#include "FUA/Analysis/HLFIRInventory.h"
+#include "FUA/Analysis/SymbolicExpr.h"
+#include "FUA/Dialect/OP2Map/OP2MapDialect.h"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fua {
+
+struct DiagnosticItem {
+  std::string code;
+  DiagnosticSeverity severity = DiagnosticSeverity::Warning;
+  std::string detail;
+  std::string opKind;
+};
+
+struct AnalyzedAccess {
+  std::string targetKey;       // canonical storage or variable key
+  std::string targetName;      // human-readable short name
+  std::string targetKind;      // "dat" | "global" | "index" | "local_array"
+  mlir::Type elementType;
+  std::vector<int64_t> perEntityShape;
+  int dummyArgIdx = -1;
+  mlir::op2map::AccessMode mode = mlir::op2map::AccessMode::unknown;
+  int indirectionDepth = 0;
+  std::vector<std::string> mapChainKeys;
+  std::vector<std::string> mapChainNames;
+  std::vector<int64_t> mapCols;        // 0-based columns accessed (or empty if scalar/all/dynamic)
+  bool mapColsAll = false;             // true if fixed inner loop covers 1..arity
+  bool mapColsDynamic = false;
+  std::string componentSelector = "static"; // "static" | "runtime:<name>"
+  std::vector<std::string> calleePath;
+  ExprPtr entityIndexExpr;
+  std::vector<ExprPtr> allSubscripts;
+  std::vector<ExprPtr> targetDeclaredExtents;
+};
+
+struct AnalyzedLoop {
+  std::string loopId;
+  std::string enclosingFuncSym;
+  std::string enclosingFuncDisplay;
+  std::string callContext = "default";
+  std::string loopKind; // "do_loop" | "do_unordered" | "cfg_loop" | "whole_array" | "array_reduction"
+  std::string sourceLoc;
+  mlir::Operation *anchorOp = nullptr;
+
+  ExprPtr lowerBound;
+  ExprPtr upperBound;
+  ExprPtr step;
+  std::string boundExprStr;
+  std::string inferredExtentKey; // canonical extent expression key (e.g. "nel", "sizes%nel")
+  std::string inferredExtentName;
+
+  bool hasFixedSmallTripCount = false;
+  int64_t constTripCount = -1;
+  bool isMeshCandidate = false;
+  bool hasInvertedArityOuter = false;
+
+  std::vector<AnalyzedAccess> accesses;
+  std::vector<DiagnosticItem> issues;
+  mlir::op2map::LoopClassification classification =
+      mlir::op2map::LoopClassification::underdefined;
+};
+
+// Optional interprocedural callback hooks populated in Milestone 3.
+struct CalleeParamEffect {
+  int paramIdx = -1;
+  mlir::op2map::AccessMode mode = mlir::op2map::AccessMode::read;
+  bool isIndirectViaParam = false;
+  int indexParamIdx = -1; // if paramIdx is indexed by formal param indexParamIdx
+  std::string globalKey;
+  std::string globalName;
+};
+
+struct CalleeEffectHook {
+  bool known = false;
+  bool isPure = false;
+  bool hasAlloc = false;
+  bool hasIO = false;
+  bool hasMPI = false;
+  bool hasIndirectCall = false;
+  bool hasEarlyReturn = false;
+  bool hasGlobalWrite = false;
+  bool hasLoops = false;
+  std::vector<CalleeParamEffect> paramEffects;
+};
+
+using CalleeLookupFn = std::function<CalleeEffectHook(llvm::StringRef)>;
+using PermutationCheckFn = std::function<bool(llvm::StringRef arrayKey, llvm::StringRef arrayName)>;
+
+struct LoopAnalysisOptions {
+  CalleeLookupFn calleeLookup;
+  PermutationCheckFn isPermutationMap;
+  // Optional override for resolving formal/var canonical keys to global storage IDs.
+  std::unordered_map<std::string, std::string> varKeyRemap;
+  std::unordered_map<std::string, std::string> varNameRemap;
+  std::unordered_map<std::string, ExprPtr> scalarBindings;
+  std::string callContext = "default";
+};
+
+// Analyze all top-level loops and whole-array operations inside `inv`.
+std::vector<AnalyzedLoop>
+analyzeFunctionLoops(const FunctionInventory &inv,
+                     const LoopAnalysisOptions &opts = {});
+
+// Classify a single AnalyzedLoop into op2_conformant / op2_near_miss / non_op2 / underdefined / non_mesh.
+mlir::op2map::LoopClassification
+classifyAnalyzedLoop(const AnalyzedLoop &loop);
+
+// Register `--fua-loop-analysis` MLIR pass for fua-opt Lit tests.
+void registerFUALoopAnalysisPass();
+
+} // namespace fua
+
+#endif // FUA_ANALYSIS_LOOPACCESSANALYSIS_H
