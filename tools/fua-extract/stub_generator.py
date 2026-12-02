@@ -167,9 +167,7 @@ def generate_module_stub(
         stub_path.write_text(CURATED_OMP_LIB, encoding="utf-8")
         return GeneratedStub(low, "omp", stub_path)
     if low in {"mpi", "mpi_f08"}:
-        src = CURATED_MPI.replace("module mpi", f"module {low}").replace(
-            "end module mpi", f"end module {low}"
-        )
+        src = CURATED_MPI.replace("module mpi", f"module {low}")
         stub_path.write_text(src, encoding="utf-8")
         return GeneratedStub(low, "mpi", stub_path)
 

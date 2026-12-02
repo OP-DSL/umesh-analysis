@@ -17,6 +17,7 @@ from dep_graph import (
     SourceUnitInfo,
     build_dependency_graph,
     discover_sources,
+    filter_included_fragments,
     scan_source_file,
 )
 from stub_generator import (
@@ -101,6 +102,29 @@ def sanitize_flang_stderr(stderr: str) -> list[str]:
     return templates
 
 
+def detect_bytecode_tool(flang_bin: Path, explicit_opt: Path | None = None) -> Path | None:
+    """Locate fua-opt or fir-opt for compact MLIR bytecode emission."""
+    candidates: list[Path] = []
+    if explicit_opt:
+        candidates.append(explicit_opt)
+    here = Path(__file__).resolve()
+    # Installed layout (<prefix>/share/fua/fua-extract -> <prefix>/bin/fua-opt)
+    if len(here.parents) >= 4:
+        candidates.append(here.parents[3] / "bin" / "fua-opt")
+    # In-tree build layout (<repo>/tools/fua-extract -> <repo>/build/bin/fua-opt)
+    if len(here.parents) >= 3:
+        candidates.append(here.parents[2] / "build" / "bin" / "fua-opt")
+    for name in ("fua-opt", "fir-opt"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    candidates.append(flang_bin.parent / "fir-opt")
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
 def run_flang_hlfir(
     flang_bin: Path,
     intrinsic_dir: Path,
@@ -115,6 +139,7 @@ def run_flang_hlfir(
     fir_opt_bin: Path | None = None,
 ) -> tuple[bool, str]:
     out_hlfir.parent.mkdir(parents=True, exist_ok=True)
+    use_pipe_bc = emit_bytecode and fir_opt_bin is not None and fir_opt_bin.is_file()
     cmd = [
         str(flang_bin),
         "-fc1",
@@ -137,23 +162,38 @@ def run_flang_hlfir(
         for d in defines:
             cmd.extend(["-D", d])
     cmd.extend(extra_flags)
-    cmd.extend(["-o", str(out_hlfir), str(source)])
 
+    if use_pipe_bc:
+        bc_path = out_hlfir.with_suffix(".hlfir.mlirbc")
+        flang_cmd = cmd + ["-o", "-", str(source)]
+        opt_cmd = [str(fir_opt_bin), "--emit-bytecode", "-", "-o", str(bc_path)]
+        p_flang = subprocess.Popen(
+            flang_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        p_opt = subprocess.Popen(
+            opt_cmd, stdin=p_flang.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        assert p_flang.stdout is not None
+        p_flang.stdout.close()
+        _, opt_err_b = p_opt.communicate()
+        _, flang_err_b = p_flang.communicate()
+        flang_err = flang_err_b.decode("utf-8", errors="replace")
+        if p_flang.returncode != 0:
+            if bc_path.exists():
+                bc_path.unlink()
+            return False, flang_err
+        if p_opt.returncode == 0 and bc_path.is_file():
+            return True, flang_err
+        # Fall back to textual HLFIR if bytecode tool rejected input
+        if bc_path.exists():
+            bc_path.unlink()
+
+    cmd.extend(["-o", str(out_hlfir), str(source)])
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         if out_hlfir.exists():
             out_hlfir.unlink()
         return False, proc.stderr
-
-    if emit_bytecode and fir_opt_bin and fir_opt_bin.is_file():
-        bc_path = out_hlfir.with_suffix(".hlfir.mlirbc")
-        bc_proc = subprocess.run(
-            [str(fir_opt_bin), "--emit-bytecode", str(out_hlfir), "-o", str(bc_path)],
-            capture_output=True,
-            text=True,
-        )
-        if bc_proc.returncode == 0:
-            out_hlfir.unlink()
     return True, proc.stderr
 
 
@@ -169,7 +209,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     flang_bin, intrinsic_dir, flang_version = detect_flang_tools(
         Path(args.flang_root) if args.flang_root else None
     )
-    fir_opt_bin = flang_bin.parent / "fir-opt"
+    fir_opt_bin = detect_bytecode_tool(
+        flang_bin, Path(args.fua_opt) if getattr(args, "fua_opt", None) else None
+    )
 
     define_names = {d.split("=", 1)[0] for d in args.define}
     sources = discover_sources(
@@ -179,10 +221,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
         sys.stderr.write(f"error: no Fortran source files found under {src_dir}\n")
         return 1
 
+    user_include_dirs = [Path(p).resolve() for p in args.include]
     unit_infos = [
         scan_source_file(p, src_dir, define_names, force_cpp=args.cpp)
         for p in sources
     ]
+    if not args.keep_included:
+        unit_infos, skipped_inc = filter_included_fragments(unit_infos, user_include_dirs)
+        if skipped_inc and not args.quiet:
+            print(f"[fua-extract] Skipped {skipped_inc} Fortran INCLUDE fragment(s)")
     dag = build_dependency_graph(unit_infos)
 
     if dag.duplicate_modules:
@@ -190,7 +237,6 @@ def cmd_scan(args: argparse.Namespace) -> int:
         for mod, files in sorted(dag.duplicate_modules.items()):
             sys.stderr.write(f"  module {mod}: {', '.join(files)}\n")
 
-    user_include_dirs = [Path(p).resolve() for p in args.include]
     created_inc_stubs = generate_missing_include_stubs(unit_infos, user_include_dirs, stub_dir)
     include_dirs = user_include_dirs + [stub_dir]
 
@@ -417,7 +463,13 @@ def main() -> int:
     p_scan.add_argument("--no-auto-stubs", dest="auto_stubs", action="store_false")
     p_scan.add_argument("--stub-on-failure", action="store_true", default=True,
                         help="Generate fallback stub .mod if a module fails Flang compilation")
-    p_scan.add_argument("--bytecode", action="store_true", help="Convert HLFIR to compact MLIR bytecode")
+    p_scan.add_argument("--bytecode", action="store_true", default=True,
+                        help="Emit compact MLIR bytecode via fua-opt/fir-opt (default on)")
+    p_scan.add_argument("--no-bytecode", dest="bytecode", action="store_false",
+                        help="Emit textual HLFIR instead of MLIR bytecode")
+    p_scan.add_argument("--fua-opt", help="Path to fua-opt or fir-opt for bytecode emission")
+    p_scan.add_argument("--keep-included", action="store_true",
+                        help="Do not skip Fortran files that are INCLUDEd by another unit")
     p_scan.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     p_scan.add_argument("-q", "--quiet", action="store_true")
     p_scan.set_defaults(func=cmd_scan)

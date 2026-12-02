@@ -7,6 +7,7 @@
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
+#include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AttrTypeSubElements.h"
@@ -147,16 +148,48 @@ public:
       return symRef;
     });
 
-    // Record original RecordType names on hlfir.designate memrefs BEFORE replacing types
-    // so we can update hlfir.designate `component` strings accurately!
+    // Record original RecordType names on hlfir.designate, fir.field_index, and
+    // fir.insert_value / fir.extract_value BEFORE replacing types so we can
+    // update field name strings accurately!
     std::unordered_map<mlir::Operation *, std::pair<std::string, std::string>>
         designateCompOrigins;
-    mod.walk([&](hlfir::DesignateOp des) {
-      if (auto comp = des.getComponent()) {
-        auto memTyInfo = inspectFortranType(des.getMemref().getType());
-        if (memTyInfo.isDerivedType) {
-          designateCompOrigins[des.getOperation()] = {
-              memTyInfo.derivedTypeName, comp->getValue().str()};
+    std::unordered_map<mlir::Operation *, std::pair<std::string, std::string>>
+        fieldIndexOrigins;
+    std::unordered_map<mlir::Operation *,
+                       std::vector<std::pair<size_t, std::pair<std::string, std::string>>>>
+        coorFieldOrigins;
+    mod.walk([&](mlir::Operation *op) {
+      if (auto des = llvm::dyn_cast<hlfir::DesignateOp>(op)) {
+        if (auto comp = des.getComponent()) {
+          auto memTyInfo = inspectFortranType(des.getMemref().getType());
+          if (memTyInfo.isDerivedType) {
+            designateCompOrigins[op] = {memTyInfo.derivedTypeName,
+                                        comp->getValue().str()};
+          }
+        }
+      } else if (auto fi = llvm::dyn_cast<fir::FieldIndexOp>(op)) {
+        if (auto recTy = llvm::dyn_cast<fir::RecordType>(fi.getOnType())) {
+          fieldIndexOrigins[op] = {recTy.getName().str(),
+                                   fi.getFieldId().str()};
+        }
+      } else if (llvm::isa<fir::InsertValueOp, fir::ExtractValueOp>(op)) {
+        if (auto coor = op->getAttrOfType<mlir::ArrayAttr>("coor")) {
+          std::vector<std::pair<size_t, std::pair<std::string, std::string>>>
+              entries;
+          for (size_t i = 0; i < coor.size(); ++i) {
+            if (auto sa = llvm::dyn_cast<mlir::StringAttr>(coor[i])) {
+              std::string recName;
+              if (i + 1 < coor.size()) {
+                if (auto ta = llvm::dyn_cast<mlir::TypeAttr>(coor[i + 1])) {
+                  if (auto rt = llvm::dyn_cast<fir::RecordType>(ta.getValue()))
+                    recName = rt.getName().str();
+                }
+              }
+              entries.push_back({i, {recName, sa.getValue().str()}});
+            }
+          }
+          if (!entries.empty())
+            coorFieldOrigins[op] = std::move(entries);
         }
       }
     });
@@ -236,6 +269,44 @@ public:
           else
             des.setComponentAttr(
                 mlir::StringAttr::get(ctx_, mapVarName(it->second.second)));
+        }
+      }
+
+      // Anonymize Fortran 2003/2008 OOP type-bound dispatch & field ops
+      if (auto disp = llvm::dyn_cast<fir::DispatchOp>(op)) {
+        std::string origMeth = disp.getMethod().str();
+        disp.setMethodAttr(
+            mlir::StringAttr::get(ctx_, mapSymbol(origMeth, "meth")));
+      } else if (auto dt = llvm::dyn_cast<fir::DTEntryOp>(op)) {
+        std::string origMeth = dt.getMethod().str();
+        dt.setMethodAttr(
+            mlir::StringAttr::get(ctx_, mapSymbol(origMeth, "meth")));
+      } else if (auto fi = llvm::dyn_cast<fir::FieldIndexOp>(op)) {
+        auto it = fieldIndexOrigins.find(op);
+        if (it != fieldIndexOrigins.end()) {
+          std::string key = it->second.first + "::" + it->second.second;
+          auto fIt = fieldNameMap_.find(key);
+          std::string anonField = fIt != fieldNameMap_.end()
+                                      ? fIt->second
+                                      : mapVarName(it->second.second);
+          fi.setFieldIdAttr(mlir::StringAttr::get(ctx_, anonField));
+        }
+      } else if (llvm::isa<fir::InsertValueOp, fir::ExtractValueOp>(op)) {
+        auto it = coorFieldOrigins.find(op);
+        if (it != coorFieldOrigins.end()) {
+          if (auto coor = op->getAttrOfType<mlir::ArrayAttr>("coor")) {
+            llvm::SmallVector<mlir::Attribute> newCoor(coor.begin(), coor.end());
+            for (const auto &[idx, recAndField] : it->second) {
+              std::string key =
+                  recAndField.first + "::" + recAndField.second;
+              auto fIt = fieldNameMap_.find(key);
+              std::string anonField = fIt != fieldNameMap_.end()
+                                          ? fIt->second
+                                          : mapVarName(recAndField.second);
+              newCoor[idx] = mlir::StringAttr::get(ctx_, anonField);
+            }
+            op->setAttr("coor", mlir::ArrayAttr::get(ctx_, newCoor));
+          }
         }
       }
 
@@ -448,12 +519,16 @@ extractMinimalAnonymizedReproducer(mlir::func::FuncOp targetFn,
                           mlir::ArrayRef<mlir::NamedAttribute>{});
   }
 
-  // Move into isolated `anonCtx` via in-memory print/parse so fir::RecordType
-  // definitions (`T_0001`, ...) are 100% isolated per reproducer!
+  // Move into isolated `anonCtx` via in-memory MLIR bytecode round-trip so
+  // fir::RecordType definitions (`T_0001`, ...) are 100% isolated per reproducer
+  // without exponential textual type printing blowup on deeply nested OOP types!
   std::string rawSlice;
   {
     llvm::raw_string_ostream ros(rawSlice);
-    repro->print(ros);
+    if (mlir::failed(mlir::writeBytecodeToFile(*repro, ros))) {
+      rawSlice.clear();
+      repro->print(ros);
+    }
   }
   auto isolatedMod =
       mlir::parseSourceString<mlir::ModuleOp>(rawSlice, &anonCtx);

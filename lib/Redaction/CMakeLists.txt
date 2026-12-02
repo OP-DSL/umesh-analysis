@@ -10,6 +10,7 @@ add_mlir_library(FUARedaction
   FIRSupport
   HLFIRDialect
   MLIRArithDialect
+  MLIRBytecodeWriter
   MLIRFuncDialect
   MLIRIR
   MLIRParser

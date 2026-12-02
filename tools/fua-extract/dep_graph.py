@@ -41,7 +41,9 @@ RE_USE = re.compile(
     r"^\s*use\s*(?:,\s*(intrinsic|non_intrinsic)\s*)?(?:::\s*)?([A-Za-z_]\w*)\b(.*)",
     re.IGNORECASE,
 )
-RE_INCLUDE = re.compile(r"""^\s*include\s+['"]([^'"]+)['"]""", re.IGNORECASE)
+RE_INCLUDE = re.compile(
+    r"""^\s*(?:#\s*)?include\s+['"<]([^'">]+)['">]""", re.IGNORECASE
+)
 
 
 @dataclass
@@ -248,6 +250,68 @@ class DependencyGraph:
     external_modules: dict[str, set[str]]  # mod_name -> imported symbols
     duplicate_modules: dict[str, list[str]]
     cyclic_units: list[SourceUnitInfo]
+
+
+def filter_included_fragments(
+    units: list[SourceUnitInfo], include_dirs: Iterable[Path] = ()
+) -> tuple[list[SourceUnitInfo], int]:
+    """Drop source files that are included into another Fortran unit via INCLUDE,
+    while propagating their USE imports into the parent translation unit."""
+    by_path: dict[Path, SourceUnitInfo] = {u.path.resolve(): u for u in units}
+    inc_dirs = [Path(d).resolve() for d in include_dirs]
+
+    included_children: dict[Path, set[Path]] = defaultdict(set)
+    all_included: set[Path] = set()
+
+    for unit in units:
+        u_path = unit.path.resolve()
+        for inc in unit.includes:
+            candidates = [u_path.parent / inc] + [d / inc for d in inc_dirs]
+            for cand in candidates:
+                rcand = cand.resolve()
+                if rcand in by_path and rcand != u_path:
+                    included_children[u_path].add(rcand)
+                    all_included.add(rcand)
+                    break
+
+    if not all_included:
+        return units, 0
+
+    # Propagate transitive USE/DEFINE info from included fragments into parent units.
+    def collect_transitive_children(root: Path) -> set[Path]:
+        visited: set[Path] = set()
+        stack = list(included_children.get(root, ()))
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(included_children.get(cur, ()))
+        return visited
+
+    kept: list[SourceUnitInfo] = []
+    for unit in units:
+        u_path = unit.path.resolve()
+        # Keep files that define a top-level MODULE even if referenced elsewhere.
+        if u_path in all_included and not unit.defines:
+            continue
+        existing_uses = {u.module: u for u in unit.uses}
+        for child_path in collect_transitive_children(u_path):
+            child = by_path[child_path]
+            for use in child.uses:
+                if use.module in existing_uses:
+                    existing_uses[use.module].only_symbols.extend(use.only_symbols)
+                else:
+                    merged = UseImport(
+                        module=use.module,
+                        intrinsic=use.intrinsic,
+                        only_symbols=list(use.only_symbols),
+                    )
+                    existing_uses[use.module] = merged
+                    unit.uses.append(merged)
+        kept.append(unit)
+
+    return kept, len(units) - len(kept)
 
 
 def build_dependency_graph(units: list[SourceUnitInfo]) -> DependencyGraph:
