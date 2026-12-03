@@ -59,9 +59,13 @@ jobs:
             tools/fua-extract/fc_wrapper.py \
             tools/fua-extract/fua_extract.py \
             tests/run_filecheck.py \
+            tests/unit/test_extract_security.py \
             tests/integration/run_interproc_e2e.py \
             tests/integration/run_fortran_smoke.py \
             tests/integration/verify_bookleaf.py
+
+      - name: fua-extract security regression tests (no Flang required)
+        run: python3 tests/unit/test_extract_security.py --tools-dir tools/fua-extract
 
       - name: Syntax-check and shellcheck bootstrap scripts
         run: |

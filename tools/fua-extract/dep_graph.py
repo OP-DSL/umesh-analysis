@@ -154,6 +154,80 @@ def join_free_form_continuations(lines: list[str]) -> list[str]:
     return logical
 
 
+_RE_NAME = r"([A-Za-z_]\w*)"
+_RE_TYPE_SPEC = (
+    r"(?:integer|real|logical|complex|character|double\s*precision|double\s*complex|byte"
+    r"|type\s*\([^)]*\)|class\s*\([^)]*\)|procedure\s*\([^)]*\))"
+)
+RE_DECL_UNIT_NAME = re.compile(
+    r"^\s*(?:(?:pure|impure|elemental|recursive|non_recursive|module)\s+)*"
+    rf"(?:{_RE_TYPE_SPEC}(?:\s*\*\s*\d+|\s*\([^)]*\))?\s+)?"
+    rf"(?:program|subroutine|function|entry|interface|block\s*data)\s+{_RE_NAME}",
+    re.IGNORECASE,
+)
+RE_DECL_MODULE_NAME = re.compile(
+    rf"^\s*(?:module(?!\s+(?:procedure|subroutine|function)\b)|submodule\s*\([^)]*\))\s+{_RE_NAME}",
+    re.IGNORECASE,
+)
+RE_DECL_TYPE_NAME = re.compile(
+    rf"^\s*type\s*(?:,[^:]*::|::|\s)\s*{_RE_NAME}\s*(?:\(|$)", re.IGNORECASE
+)
+RE_DECL_ENTITIES = re.compile(
+    rf"^\s*(?:{_RE_TYPE_SPEC}|dimension|parameter|allocatable|pointer|target|external"
+    r"|intrinsic|save|namelist\s*/[^/]*/)[^:]*::(.*)$",
+    re.IGNORECASE,
+)
+RE_DECL_COMMON = re.compile(r"\b(?:common|namelist)\s*/\s*([A-Za-z_]\w*)\s*/", re.IGNORECASE)
+RE_DECL_ASSOC = re.compile(rf"=>\s*{_RE_NAME}")
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    items: list[str] = []
+    depth = 0
+    cur = []
+    for ch in text:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            items.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    items.append("".join(cur))
+    return items
+
+
+def scan_declared_names(path: Path) -> list[str]:
+    """Best-effort list of identifiers DECLARED in a Fortran source file (program units,
+    procedures, derived types, declared entities, common/namelist blocks, procedure
+    bindings). Used for units Flang failed to compile, so the redaction auditor still
+    knows their proprietary names even though no HLFIR exists for them.
+    Deliberately over-approximate: every preprocessor branch is scanned."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    stmts = join_free_form_continuations(
+        [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    )
+    names: set[str] = set()
+    for stmt in stmts:
+        for rx in (RE_DECL_UNIT_NAME, RE_DECL_MODULE_NAME, RE_DECL_TYPE_NAME):
+            if m := rx.match(stmt):
+                names.add(m.group(1).lower())
+        for m in RE_DECL_COMMON.finditer(stmt):
+            names.add(m.group(1).lower())
+        if m := RE_DECL_ENTITIES.match(stmt):
+            for ent in _split_top_level_commas(m.group(1)):
+                if em := re.match(rf"\s*{_RE_NAME}", ent):
+                    names.add(em.group(1).lower())
+                for am in RE_DECL_ASSOC.finditer(ent):
+                    names.add(am.group(1).lower())
+    return sorted(names)
+
+
 def scan_source_file(
     path: Path, root: Path, defines: set[str], force_cpp: bool = False
 ) -> SourceUnitInfo:

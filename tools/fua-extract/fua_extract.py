@@ -23,6 +23,7 @@ from dep_graph import (
     build_dependency_graph,
     discover_sources,
     filter_included_fragments,
+    scan_declared_names,
     scan_source_file,
 )
 from stub_generator import (
@@ -376,19 +377,60 @@ def apply_lenient_flang_fixups(
     return out, applied
 
 
+# Preprocessor diagnostics whose message body is free text copied from the source
+# (`#error ACME licence missing ...`); the body is dropped entirely.
+RE_SAN_PREPROC_DIRECTIVE = re.compile(r"^#\s*(error|warning)\b", re.IGNORECASE)
+# Any whitespace-delimited run containing a path separator (POSIX, relative, Windows).
+RE_SAN_PATHISH = re.compile(r"""[^\s'"`,;()\[\]]*[/\\][^\s'"`,;()\[\]]*""")
+# Bare file names with source/include/module extensions.
+RE_SAN_FILENAME = re.compile(
+    r"\b[\w.+-]+\.(?:f|for|ftn|fpp|f77|f90|f95|f03|f08|f18|inc|h|hh|hpp|fh|mod|smod|c|cc|cpp|cxx)\b",
+    re.IGNORECASE,
+)
+# Identifier-shaped words that are unlikely to be fixed Flang message vocabulary:
+# anything with an underscore, or mixing letters and digits (REAL(8) tokenises as
+# `REAL` and `8`, so it is preserved).
+RE_SAN_IDENTISH = re.compile(
+    r"\b(?:[A-Za-z]\w*_\w*|_\w+|[A-Za-z]+\d\w*|\d+[A-Za-z_]\w*)\b"
+)
+
+
+def sanitize_flang_message(msg: str) -> str:
+    """Reduce one Flang diagnostic message body to a template safe for export."""
+    m = RE_SAN_PREPROC_DIRECTIVE.match(msg.strip())
+    if m:
+        return f"#{m.group(1).lower()} directive <TEXT>"
+    # Use quote-free sentinels while redacting so leftover (unbalanced) quotes can be
+    # detected afterwards.
+    msg = re.sub(r"'[^']*'", "\x01SQ\x01", msg)
+    msg = re.sub(r'"[^"]*"', "\x01DQ\x01", msg)
+    msg = re.sub(r"`[^`]*`", "\x01BQ\x01", msg)
+    cut = min((i for i in (msg.find(q) for q in ("'", '"', "`")) if i >= 0), default=-1)
+    if cut >= 0:
+        msg = msg[:cut] + "<TRUNCATED>"
+    msg = RE_SAN_PATHISH.sub(
+        lambda m: "<PATH>" if re.search(r"\w", m.group(0)) else m.group(0), msg
+    )
+    msg = RE_SAN_FILENAME.sub("<FILE>", msg)
+    msg = RE_SAN_IDENTISH.sub("<ID>", msg)
+    return (
+        msg.replace("\x01SQ\x01", "'<ID>'")
+        .replace("\x01DQ\x01", '"<STR>"')
+        .replace("\x01BQ\x01", "`<ID>`")
+    )
+
+
 def sanitize_flang_stderr(stderr: str) -> list[str]:
-    """Strip paths, line numbers, source snippets, and quoted identifiers from Flang errors."""
+    """Strip paths, line numbers, source snippets, quoted identifiers, identifier-shaped
+    words, and preprocessor free text from Flang errors (output goes into the
+    redacted LLM bundle, so err on the side of removing too much)."""
     templates: list[str] = []
     seen: set[str] = set()
     for line in stderr.splitlines():
         m = re.search(r":\d+:\d+:\s*(error|warning):\s*(.+)$", line)
         if not m:
             continue
-        severity, msg = m.group(1), m.group(2)
-        # Redact single- and double-quoted identifiers/paths.
-        msg = re.sub(r"'[^']*'", "'<ID>'", msg)
-        msg = re.sub(r'"[^"]*"', '"<STR>"', msg)
-        msg = re.sub(r"/[^\s:,]+", "<PATH>", msg)
+        severity, msg = m.group(1), sanitize_flang_message(m.group(2))
         entry = f"{severity}: {msg}"
         if entry not in seen:
             seen.add(entry)
@@ -402,12 +444,29 @@ def detect_bytecode_tool(flang_bin: Path, explicit_opt: Path | None = None) -> P
     if explicit_opt:
         candidates.append(explicit_opt)
     here = Path(__file__).resolve()
-    # Installed layout (<prefix>/share/fua/fua-extract -> <prefix>/bin/fua-opt)
-    if len(here.parents) >= 4:
-        candidates.append(here.parents[3] / "bin" / "fua-opt")
-    # In-tree build layout (<repo>/tools/fua-extract -> <repo>/build/bin/fua-opt)
-    if len(here.parents) >= 3:
-        candidates.append(here.parents[2] / "build" / "bin" / "fua-opt")
+    # Only derive sibling-binary paths from layouts we recognise. Guessing
+    # `parents[3]/bin` for a source checkout would point OUTSIDE the repository
+    # (e.g. /tmp/bin/fua-opt for a clone in /tmp), letting another local user plant a
+    # binary that receives the full proprietary HLFIR on stdin.
+    parents = here.parents
+    is_installed_layout = (
+        len(parents) >= 4
+        and parents[0].name == "fua-extract"
+        and parents[1].name == "fua"
+        and parents[2].name == "share"
+    )
+    is_source_layout = (
+        len(parents) >= 3
+        and parents[0].name == "fua-extract"
+        and parents[1].name == "tools"
+        and (parents[2] / "CMakeLists.txt").is_file()
+    )
+    if is_installed_layout:
+        # <prefix>/share/fua/fua-extract/fua_extract.py -> <prefix>/bin/fua-opt
+        candidates.append(parents[3] / "bin" / "fua-opt")
+    elif is_source_layout:
+        # <repo>/tools/fua-extract/fua_extract.py -> <repo>/build/bin/fua-opt
+        candidates.append(parents[2] / "build" / "bin" / "fua-opt")
     for name in ("fua-opt", "fir-opt"):
         found = shutil.which(name)
         if found:
@@ -704,8 +763,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
             if f_rel != primary_rel:
                 secondary_dup_rels.add(f_rel)
 
-    created_inc_stubs = generate_missing_include_stubs(unit_infos, user_include_dirs, stub_dir)
-    include_dirs = user_include_dirs + [stub_dir]
+    inc_stub_search_dirs: list[Path] = []
+    created_inc_stubs = generate_missing_include_stubs(
+        unit_infos, user_include_dirs, stub_dir, extra_search_dirs=inc_stub_search_dirs
+    )
+    include_dirs = user_include_dirs + [stub_dir] + inc_stub_search_dirs
 
     generated_stubs: list[GeneratedStub] = []
     if args.auto_stubs and dag.external_modules:
@@ -926,6 +988,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 "local_errors": local_errs,
                 "error_summary": stderr.splitlines()[:8] if not ok else [],
                 "sanitized_errors": sanitize_flang_stderr(stderr) if not ok else [],
+                # No HLFIR exists for failed units, so record their declared names for the
+                # RedactionAuditor's forbidden lexicon (local manifest only, never exported).
+                "declared_names": scan_declared_names(unit.path) if not ok else [],
             }
         finally:
             clear_active(unit.rel_path)

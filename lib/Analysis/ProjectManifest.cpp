@@ -69,6 +69,7 @@ llvm::Expected<ProjectManifest> loadProjectManifest(llvm::StringRef jsonPath) {
       u.modulesUsed = jsonStringArray(*uObj, "modules_used");
       u.errorSummary = jsonStringArray(*uObj, "error_summary");
       u.sanitizedErrors = jsonStringArray(*uObj, "sanitized_errors");
+      u.declaredNames = jsonStringArray(*uObj, "declared_names");
       m.units.push_back(std::move(u));
     }
   }

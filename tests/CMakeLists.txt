@@ -101,6 +101,13 @@ add_test(
     --input "${CMAKE_CURRENT_SOURCE_DIR}/integration/interproc_end2end.mlir"
 )
 
+add_test(
+  NAME unit_extract_security
+  COMMAND ${FUA_PYTHON_EXECUTABLE}
+    "${CMAKE_CURRENT_SOURCE_DIR}/unit/test_extract_security.py"
+    --tools-dir "${CMAKE_SOURCE_DIR}/tools/fua-extract"
+)
+
 if(FUA_FLANG_EXECUTABLE)
   get_filename_component(_fua_flang_bin_dir "${FUA_FLANG_EXECUTABLE}" DIRECTORY)
   get_filename_component(_fua_flang_root "${_fua_flang_bin_dir}" DIRECTORY)

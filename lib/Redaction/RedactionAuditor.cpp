@@ -248,6 +248,11 @@ ForbiddenLexicon buildForbiddenLexicon(const WholeProgram &wp) {
       addForbiddenToken(m, lex);
     for (const auto &m : u.meta.modulesUsed)
       addForbiddenToken(m, lex);
+    // Units that failed Flang extraction have no HLFIR, so their identifiers are not
+    // reachable via funcBySymbol/globalBySymbol below. Their sanitized frontend
+    // errors ARE exported, so cover them with fua-extract's source-level scan.
+    for (const auto &n : u.meta.declaredNames)
+      addForbiddenToken(n, lex);
   }
 
   std::unordered_set<const void *> visitedTypes;

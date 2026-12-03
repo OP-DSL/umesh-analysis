@@ -25,6 +25,9 @@ struct ManifestUnit {
   std::string status; // "ok" | "failed"
   std::vector<std::string> errorSummary;
   std::vector<std::string> sanitizedErrors;
+  // Identifiers declared in units that failed Flang extraction (no HLFIR exists for
+  // them); fed into the RedactionAuditor's forbidden lexicon.
+  std::vector<std::string> declaredNames;
 };
 
 struct ExternalStubInfo {

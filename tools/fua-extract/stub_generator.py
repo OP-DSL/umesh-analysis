@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -633,10 +634,62 @@ def generate_module_stub(
     return GeneratedStub(low, category, stub_path)
 
 
+MAX_INCLUDE_UP_LEVELS = 16
+
+
+def resolve_include_stub_location(inc: str, stub_dir: Path) -> tuple[Path, Path] | None:
+    """Map an INCLUDE name from (untrusted) source text to a stub location that is
+    guaranteed to stay inside `stub_dir`.
+
+    Returns (stub_file, search_dir): Flang resolves `search_dir / inc` to `stub_file`,
+    so `search_dir` must be passed as `-I`. Leading `../` components are absorbed by
+    nesting `search_dir` that many levels below `stub_dir/up<N>/`, so a relative
+    include such as `../common/defs.inc` still resolves without ever writing outside
+    `stub_dir`. Absolute paths, NUL bytes, and excessive `..` depth are rejected (None).
+    """
+    if not inc or "\x00" in inc or inc.startswith("/"):
+        return None
+    parts = [p for p in inc.split("/") if p not in ("", ".")]
+    # Collapse inner `a/../b` while counting the `..` that escape the include root.
+    norm: list[str] = []
+    ups = 0
+    for p in parts:
+        if p == "..":
+            if norm:
+                norm.pop()
+            else:
+                ups += 1
+        else:
+            norm.append(p)
+    if not norm or ups > MAX_INCLUDE_UP_LEVELS:
+        return None
+
+    base = stub_dir.resolve()
+    search_dir = base / f"up{ups}" if ups else base
+    for _ in range(ups):
+        search_dir = search_dir / "u"
+    stub_file = (search_dir / inc).resolve()
+    try:
+        stub_file.relative_to(base)
+    except ValueError:
+        return None
+    if stub_file == base:
+        return None
+    return stub_file, search_dir
+
+
 def generate_missing_include_stubs(
-    units: Iterable[SourceUnitInfo], include_dirs: list[Path], stub_dir: Path
+    units: Iterable[SourceUnitInfo],
+    include_dirs: list[Path],
+    stub_dir: Path,
+    extra_search_dirs: list[Path] | None = None,
 ) -> list[Path]:
-    """Generate curated stubs for missing Fortran INCLUDE files like silo.inc."""
+    """Generate curated stubs for missing Fortran INCLUDE files like silo.inc.
+
+    Every stub is written strictly inside `stub_dir` (INCLUDE names come from source
+    text and are untrusted). Additional `-I` directories needed to resolve stubs for
+    `../`-relative includes are appended to `extra_search_dirs`.
+    """
     created: list[Path] = []
     seen: set[str] = set()
     for unit in units:
@@ -644,14 +697,30 @@ def generate_missing_include_stubs(
             if inc in seen:
                 continue
             seen.add(inc)
+            loc = resolve_include_stub_location(inc, stub_dir)
+            if loc is None:
+                sys.stderr.write(
+                    "warning: not generating a stub for an INCLUDE with an absolute or "
+                    f"out-of-tree path in {unit.rel_path}\n"
+                )
+                continue
+            out_path, search_dir = loc
             exists = any((d / inc).is_file() for d in include_dirs) or (
                 unit.path.parent / inc
             ).is_file()
             if exists:
                 continue
             stub_dir.mkdir(parents=True, exist_ok=True)
-            out_path = stub_dir / inc
             out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.is_symlink() or (out_path.exists() and not out_path.is_file()):
+                continue
+            if (
+                extra_search_dirs is not None
+                and search_dir != stub_dir.resolve()
+                and search_dir not in extra_search_dirs
+            ):
+                search_dir.mkdir(parents=True, exist_ok=True)
+                extra_search_dirs.append(search_dir)
             if Path(inc).name.lower() == "silo.inc":
                 out_path.write_text(CURATED_SILO_INC, encoding="utf-8")
             else:
