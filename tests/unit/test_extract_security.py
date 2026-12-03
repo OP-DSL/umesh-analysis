@@ -47,12 +47,16 @@ def test_include_stubs(tmp: Path) -> None:
     sentinel.write_text("SENTINEL\n")
     abs_target = tmp / "abs_created.inc"
 
+    existing_abs = tmp / "existing_sys.inc"
+    existing_abs.write_text("! existing system include\n")
+
     includes = [
         "../../keep.txt",
         "../common/defs.inc",
         "sub/dir/local.inc",
         "a/../b.inc",
         str(abs_target),
+        str(existing_abs),
         "../" * 40 + "deep.inc",
     ]
     body = "".join(f"  include '{inc}'\n" for inc in includes)
@@ -65,6 +69,7 @@ def test_include_stubs(tmp: Path) -> None:
     base = stub_dir.resolve()
 
     check(sentinel.read_text() == "SENTINEL\n", "file outside stub dir is not overwritten")
+    check(existing_abs.read_text() == "! existing system include\n", "existing absolute INCLUDE left untouched")
     check(not abs_target.exists(), "absolute INCLUDE path does not create a file")
     check(len(created) == 4, f"stubs created only for the 4 safe includes (got {len(created)})")
     for p in created:
@@ -79,11 +84,11 @@ def test_include_stubs(tmp: Path) -> None:
 
     search = [base] + extra
     for inc in ("../../keep.txt", "../common/defs.inc", "sub/dir/local.inc", "a/../b.inc"):
-        hit = any((d / inc).resolve().is_file() for d in search)
-        check(hit, f"'{inc}' still resolves through the stub search dirs")
+        hit = any(os.path.isfile(os.path.join(str(d), inc)) for d in search)
+        check(hit, f"'{inc}' resolves via OS filesystem lookup through the stub search dirs")
     leftovers = [p for p in tmp.rglob("*") if p.is_file()
                  and not str(p.resolve()).startswith(str(base))
-                 and p.name not in ("keep.txt", "unit.f90")]
+                 and p.name not in ("keep.txt", "unit.f90", "existing_sys.inc")]
     check(not leftovers, "no files written anywhere else")
 
 

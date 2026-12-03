@@ -62,6 +62,7 @@ jobs:
             tests/unit/test_extract_security.py \
             tests/integration/run_interproc_e2e.py \
             tests/integration/run_fortran_smoke.py \
+            tests/integration/run_extract_resilience.py \
             tests/integration/verify_bookleaf.py
 
       - name: fua-extract security regression tests (no Flang required)

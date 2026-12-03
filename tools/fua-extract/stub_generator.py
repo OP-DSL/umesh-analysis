@@ -697,6 +697,12 @@ def generate_missing_include_stubs(
             if inc in seen:
                 continue
             seen.add(inc)
+            if "\x00" not in inc:
+                exists = any((d / inc).is_file() for d in include_dirs) or (
+                    unit.path.parent / inc
+                ).is_file()
+                if exists:
+                    continue
             loc = resolve_include_stub_location(inc, stub_dir)
             if loc is None:
                 sys.stderr.write(
@@ -705,18 +711,29 @@ def generate_missing_include_stubs(
                 )
                 continue
             out_path, search_dir = loc
-            exists = any((d / inc).is_file() for d in include_dirs) or (
-                unit.path.parent / inc
-            ).is_file()
-            if exists:
-                continue
+            base = stub_dir.resolve()
             stub_dir.mkdir(parents=True, exist_ok=True)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             if out_path.is_symlink() or (out_path.exists() and not out_path.is_file()):
                 continue
+            # Ensure intermediate directories traversed by inner `a/../b` segments exist
+            # strictly inside `base` so OS-level `open(search_dir / inc)` resolves on Linux.
+            cur_dir = search_dir
+            for seg in [p for p in inc.split("/")[:-1] if p not in ("", ".")]:
+                if seg == "..":
+                    cur_dir = cur_dir.parent
+                else:
+                    cur_dir = cur_dir / seg
+                    cur_res = cur_dir.resolve()
+                    try:
+                        cur_res.relative_to(base)
+                    except ValueError:
+                        continue
+                    if cur_res != base and not cur_res.is_symlink():
+                        cur_res.mkdir(parents=True, exist_ok=True)
             if (
                 extra_search_dirs is not None
-                and search_dir != stub_dir.resolve()
+                and search_dir != base
                 and search_dir not in extra_search_dirs
             ):
                 search_dir.mkdir(parents=True, exist_ok=True)

@@ -159,7 +159,9 @@ const std::unordered_set<std::string> &getSyntaxAllowlist() {
       "e_frontend_flang_error", "e_scratch_set_alias_conflict",
       "e_scratch_rank_reinterpret", "e_off_loop_scalar_access",
       "e_off_loop_whole_array", "e_off_loop_halo_exchange",
-      "e_off_loop_realloc", "e_off_loop_io"
+      "e_off_loop_realloc", "e_off_loop_io",
+      // Sanitizer placeholder/template tokens emitted by fua_extract::sanitize_flang_message
+      "text", "directive", "truncated"
   };
   return kAllow;
 }
