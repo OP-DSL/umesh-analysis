@@ -110,6 +110,9 @@ apptainer exec --cleanenv --containall \
 | Extra Flang frontend flags (e.g. default real-8) | `--flang-flag -fdefault-real-8` |
 | Keep textual `.hlfir` instead of compact `.mlirbc` | `--no-bytecode` |
 | Disable automatic legacy fixups (`LOGICAL ==`, `#error`, short `DATE_AND_TIME`, implicit `REAL`→`INT`) | `--strict-flang` |
+| Print per-unit progress, timing, and output sizes | `-v` / `--verbose` |
+| Print full `flang`/`fua-opt` commands, DAG levels, and retry trace | `--debug` |
+| Set per-unit timeout / in-flight heartbeat interval (seconds) | `--timeout 300 --heartbeat 15` |
 | Print `<ID>`-redacted Flang errors on terminal instead of local symbols | `--redact-stderr` |
 
 > **Local Extraction Diagnostics & Legacy Resilience:**

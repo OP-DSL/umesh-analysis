@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -228,17 +229,37 @@ def discover_sources(
         exts.update({".f", ".F", ".f77", ".F77"})
 
     exclude_patterns = list(excludes)
-    found: list[Path] = []
-    for path in sorted(src_dir.rglob("*")):
-        if not path.is_file() or path.suffix not in exts:
-            continue
-        rel = str(path.relative_to(src_dir))
-        if any(
+    skip_dirs = {".git", ".svn", ".hg", "__pycache__"}
+
+    def is_excluded(path: Path, rel: str) -> bool:
+        return any(
             path.match(pat) or Path(rel).match(pat) or pat in rel
             for pat in exclude_patterns
-        ):
-            continue
-        found.append(path)
+        )
+
+    found: list[Path] = []
+    for root_str, dirnames, filenames in os.walk(src_dir):
+        root_path = Path(root_str)
+        # Prune VCS and excluded directories before descending (avoids walking huge build/data trees)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in skip_dirs:
+                continue
+            dp = root_path / d
+            drel = str(dp.relative_to(src_dir))
+            if is_excluded(dp, drel):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            path = root_path / fname
+            if path.suffix not in exts:
+                continue
+            rel = str(path.relative_to(src_dir))
+            if is_excluded(path, rel):
+                continue
+            found.append(path)
     return found
 
 

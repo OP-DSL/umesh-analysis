@@ -8,10 +8,15 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
+from typing import Callable
 
 from dep_graph import (
     SourceUnitInfo,
@@ -414,6 +419,14 @@ def detect_bytecode_tool(flang_bin: Path, explicit_opt: Path | None = None) -> P
     return None
 
 
+def _format_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{num_bytes} B"
+
+
 def run_flang_hlfir(
     flang_bin: Path,
     intrinsic_dir: Path,
@@ -428,11 +441,14 @@ def run_flang_hlfir(
     fir_opt_bin: Path | None = None,
     orig_source_dir: Path | None = None,
     write_mod_dir: Path | None = None,
+    timeout_sec: float | None = 300.0,
+    debug_cb: Callable[[str], None] | None = None,
 ) -> tuple[bool, str]:
     out_hlfir.parent.mkdir(parents=True, exist_ok=True)
     effective_mod_dir = write_mod_dir or mod_dir
     effective_mod_dir.mkdir(parents=True, exist_ok=True)
     use_pipe_bc = emit_bytecode and fir_opt_bin is not None and fir_opt_bin.is_file()
+    eff_timeout = timeout_sec if (timeout_sec is not None and timeout_sec > 0) else None
     cmd = [
         str(flang_bin),
         "-fc1",
@@ -463,29 +479,111 @@ def run_flang_hlfir(
         bc_path = out_hlfir.with_suffix(".hlfir.mlirbc")
         flang_cmd = cmd + ["-o", "-", str(source)]
         opt_cmd = [str(fir_opt_bin), "--emit-bytecode", "-", "-o", str(bc_path)]
-        p_flang = subprocess.Popen(
-            flang_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-        p_opt = subprocess.Popen(
-            opt_cmd, stdin=p_flang.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-        assert p_flang.stdout is not None
-        p_flang.stdout.close()
-        _, opt_err_b = p_opt.communicate()
-        _, flang_err_b = p_flang.communicate()
-        flang_err = flang_err_b.decode("utf-8", errors="replace")
+        if debug_cb:
+            debug_cb(f"exec: {shlex.join(flang_cmd)} | {shlex.join(opt_cmd)}")
+        # Redirect stderr of both processes to temporary files instead of pipes so a
+        # verbose Flang warning/error stream (>64 KB) can never fill the OS pipe buffer
+        # and deadlock while p_opt waits on flang's stdout.
+        with (
+            tempfile.TemporaryFile() as flang_err_f,
+            tempfile.TemporaryFile() as opt_err_f,
+        ):
+            p_flang = subprocess.Popen(
+                flang_cmd, stdout=subprocess.PIPE, stderr=flang_err_f
+            )
+            p_opt = subprocess.Popen(
+                opt_cmd,
+                stdin=p_flang.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=opt_err_f,
+            )
+            assert p_flang.stdout is not None
+            p_flang.stdout.close()
+
+            timed_out = False
+            deadline = (
+                time.monotonic() + eff_timeout if eff_timeout is not None else None
+            )
+            try:
+                rem = (
+                    max(0.1, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
+                p_opt.wait(timeout=rem)
+                rem2 = (
+                    max(0.1, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
+                p_flang.wait(timeout=rem2)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                for proc in (p_flang, p_opt):
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                for proc in (p_flang, p_opt):
+                    if proc.poll() is None:
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=3.0)
+                            except OSError:
+                                pass
+
+            flang_err_f.seek(0)
+            flang_err = flang_err_f.read().decode("utf-8", errors="replace")
+            opt_err_f.seek(0)
+            opt_err = opt_err_f.read().decode("utf-8", errors="replace")
+
+        if timed_out:
+            if bc_path.exists():
+                bc_path.unlink()
+            return (
+                False,
+                f"{source}:1:1: error: fua-extract timed out after {eff_timeout:g}s\n{flang_err}",
+            )
         if p_flang.returncode != 0:
             if bc_path.exists():
                 bc_path.unlink()
             return False, flang_err
         if p_opt.returncode == 0 and bc_path.is_file():
+            if debug_cb and flang_err.strip():
+                debug_cb(f"flang warnings ({source.name}):\n{flang_err.strip()[:2000]}")
             return True, flang_err
         # Fall back to textual HLFIR if bytecode tool rejected input
+        if debug_cb:
+            debug_cb(
+                f"bytecode tool exited {p_opt.returncode} for {source.name}, "
+                f"falling back to textual HLFIR: {opt_err.strip()[:500]}"
+            )
         if bc_path.exists():
             bc_path.unlink()
 
     cmd.extend(["-o", str(out_hlfir), str(source)])
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if debug_cb:
+        debug_cb(f"exec: {shlex.join(cmd)}")
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=eff_timeout
+        )
+    except subprocess.TimeoutExpired as exc:
+        if out_hlfir.exists():
+            out_hlfir.unlink()
+        partial = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        return (
+            False,
+            f"{source}:1:1: error: fua-extract timed out after {eff_timeout:g}s\n{partial}",
+        )
     if proc.returncode != 0:
         if out_hlfir.exists():
             out_hlfir.unlink()
@@ -494,6 +592,7 @@ def run_flang_hlfir(
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    t_total = time.monotonic()
     src_dir = Path(args.src_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
     hlfir_dir = out_dir / "hlfir"
@@ -504,31 +603,87 @@ def cmd_scan(args: argparse.Namespace) -> int:
     for d in (out_dir, hlfir_dir, mod_dir, stub_dir, log_dir, compat_dir):
         d.mkdir(parents=True, exist_ok=True)
 
+    debug = bool(getattr(args, "debug", False))
+    verbose = bool(getattr(args, "verbose", False)) or debug
+    quiet = bool(args.quiet) and not debug
+    timeout_sec = getattr(args, "timeout", 300.0)
+    heartbeat_sec = getattr(args, "heartbeat", 15.0)
+    io_lock = threading.Lock()
+
+    def log_out(msg: str) -> None:
+        if quiet:
+            return
+        with io_lock:
+            print(msg, flush=True)
+
+    def log_err(msg: str) -> None:
+        if quiet:
+            return
+        with io_lock:
+            sys.stderr.write(msg + "\n")
+            sys.stderr.flush()
+
+    def log_debug(msg: str) -> None:
+        if not debug:
+            return
+        with io_lock:
+            sys.stderr.write(f"[fua-extract DEBUG] {msg}\n")
+            sys.stderr.flush()
+
     flang_bin, intrinsic_dir, flang_version = detect_flang_tools(
         Path(args.flang_root) if args.flang_root else None
     )
     fir_opt_bin = detect_bytecode_tool(
         flang_bin, Path(args.fua_opt) if getattr(args, "fua_opt", None) else None
     )
+    log_debug(
+        f"flang={flang_bin} ({flang_version}), intrinsic_dir={intrinsic_dir}, "
+        f"bytecode_tool={fir_opt_bin}, timeout={timeout_sec}s, heartbeat={heartbeat_sec}s"
+    )
 
     define_names = {d.split("=", 1)[0] for d in args.define}
+    t_phase = time.monotonic()
+    log_out(f"[fua-extract] Discovering Fortran sources under {src_dir} ...")
     sources = discover_sources(
         src_dir, excludes=args.exclude, include_fixed=args.include_fixed
     )
     if not sources:
         sys.stderr.write(f"error: no Fortran source files found under {src_dir}\n")
         return 1
+    log_out(
+        f"[fua-extract] Found {len(sources)} Fortran source file(s) "
+        f"({time.monotonic() - t_phase:.1f}s); scanning dependencies ..."
+    )
 
+    t_phase = time.monotonic()
     user_include_dirs = [Path(p).resolve() for p in args.include]
-    unit_infos = [
-        scan_source_file(p, src_dir, define_names, force_cpp=args.cpp)
-        for p in sources
-    ]
+    unit_infos: list[SourceUnitInfo] = []
+    for idx_s, p in enumerate(sources, start=1):
+        unit_infos.append(scan_source_file(p, src_dir, define_names, force_cpp=args.cpp))
+        if verbose and len(sources) >= 100 and (idx_s % 100 == 0 or idx_s == len(sources)):
+            log_out(f"[fua-extract] Scanned dependencies: {idx_s}/{len(sources)} files ...")
+
     if not args.keep_included:
         unit_infos, skipped_inc = filter_included_fragments(unit_infos, user_include_dirs)
-        if skipped_inc and not args.quiet:
-            print(f"[fua-extract] Skipped {skipped_inc} Fortran INCLUDE fragment(s)")
+        if skipped_inc:
+            log_out(f"[fua-extract] Skipped {skipped_inc} Fortran INCLUDE fragment(s)")
     dag = build_dependency_graph(unit_infos)
+    log_out(
+        f"[fua-extract] Built DAG: {len(unit_infos)} unit(s) across {len(dag.levels)} level(s) "
+        f"({len(dag.external_modules)} external module(s), {len(dag.cyclic_units)} cyclic) "
+        f"({time.monotonic() - t_phase:.1f}s)"
+    )
+    if debug:
+        for li, lv in enumerate(dag.levels, start=1):
+            log_debug(
+                f"DAG level {li}/{len(dag.levels)} ({len(lv)} units): "
+                + ", ".join(u.rel_path for u in lv[:12])
+                + (f", ... (+{len(lv) - 12} more)" if len(lv) > 12 else "")
+            )
+        if dag.cyclic_units:
+            log_debug(
+                "Cyclic units: " + ", ".join(u.rel_path for u in dag.cyclic_units)
+            )
 
     if dag.duplicate_modules:
         sys.stderr.write(
@@ -537,6 +692,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         )
         for mod, files in sorted(dag.duplicate_modules.items()):
             sys.stderr.write(f"  module {mod}: {', '.join(files)}\n")
+        sys.stderr.flush()
 
     # Units that re-define a module whose primary provider is another file write .mod files
     # into a private scratch directory so parallel compilation never races on mods/<mod>.mod.
@@ -553,7 +709,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     generated_stubs: list[GeneratedStub] = []
     if args.auto_stubs and dag.external_modules:
-        for mod_name, syms in sorted(dag.external_modules.items()):
+        n_ext = len(dag.external_modules)
+        log_out(f"[fua-extract] Generating & compiling {n_ext} external stub module(s) ...")
+        for stub_i, (mod_name, syms) in enumerate(sorted(dag.external_modules.items()), start=1):
+            if verbose:
+                log_out(f"[fua-extract]   stub [{stub_i}/{n_ext}] {mod_name}")
             stub = generate_module_stub(mod_name, syms, unit_infos, stub_dir)
             ok, err = run_flang_hlfir(
                 flang_bin,
@@ -565,123 +725,139 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 stub.source_path,
                 stub_dir / f"{mod_name}.stub.hlfir",
                 preprocessed=False,
+                timeout_sec=timeout_sec,
+                debug_cb=log_debug if debug else None,
             )
             if ok:
                 generated_stubs.append(stub)
             else:
-                sys.stderr.write(f"warning: failed to compile stub module '{mod_name}': {err}\n")
+                log_err(f"warning: failed to compile stub module '{mod_name}': {err}")
 
-    # Compile each DAG level in parallel.
+    # Compile each DAG level in parallel with live progress and in-flight heartbeat.
     manifest_units: list[dict[str, object]] = []
+    total_units = sum(len(lv) for lv in dag.levels)
     succeeded = 0
     failed = 0
+    completed = 0
     unit_counter = 0
 
+    active_lock = threading.Lock()
+    active_units: dict[str, tuple[float, str]] = {}  # rel_path -> (start_time, stage)
+
+    def set_stage(rel_path: str, stage: str) -> None:
+        with active_lock:
+            prev = active_units.get(rel_path)
+            active_units[rel_path] = (prev[0] if prev else time.monotonic(), stage)
+
+    def clear_active(rel_path: str) -> None:
+        with active_lock:
+            active_units.pop(rel_path, None)
+
     def compile_one(unit: SourceUnitInfo, uid: str) -> dict[str, object]:
+        t0 = time.monotonic()
         safe_stem = unit.rel_path.replace("/", "__").replace("\\", "__")
         out_hlfir = hlfir_dir / f"{safe_stem}.hlfir"
         unit_write_mod_dir = (
             out_dir / "dup_mods" / safe_stem if unit.rel_path in secondary_dup_rels else mod_dir
         )
-        ok, stderr = run_flang_hlfir(
-            flang_bin=flang_bin,
-            intrinsic_dir=intrinsic_dir,
-            mod_dir=mod_dir,
-            include_dirs=include_dirs,
-            defines=args.define,
-            extra_flags=args.flang_flag,
-            source=unit.path,
-            out_hlfir=out_hlfir,
-            preprocessed=unit.preprocessed,
-            emit_bytecode=args.bytecode,
-            fir_opt_bin=fir_opt_bin,
-            write_mod_dir=unit_write_mod_dir,
-        )
+        set_stage(unit.rel_path, "flang")
+        if debug:
+            log_debug(f"START {uid} {unit.rel_path}")
+        try:
+            ok, stderr = run_flang_hlfir(
+                flang_bin=flang_bin,
+                intrinsic_dir=intrinsic_dir,
+                mod_dir=mod_dir,
+                include_dirs=include_dirs,
+                defines=args.define,
+                extra_flags=args.flang_flag,
+                source=unit.path,
+                out_hlfir=out_hlfir,
+                preprocessed=unit.preprocessed,
+                emit_bytecode=args.bytecode,
+                fir_opt_bin=fir_opt_bin,
+                write_mod_dir=unit_write_mod_dir,
+                timeout_sec=timeout_sec,
+                debug_cb=log_debug if debug else None,
+            )
 
-        # Optional surgical lenient retry for legacy Fortran extensions (never touches src_dir):
-        #   - LOGICAL ==/.eq. -> .eqv., /=/.ne. -> .neqv.
-        #   - #error directives from unset vendor/license/platform macros
-        #   - CALL DATE_AND_TIME(VALUES=...) with array size < 8
-        compat_fixups: list[str] = []
-        if not ok and args.lenient_retry:
-            try:
-                cur_lines = unit.path.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                cur_lines = []
-            if cur_lines:
-                scratch_src = compat_dir / f"{safe_stem}{unit.path.suffix}"
-                cur_src = unit.path
-                for _attempt in range(6):
-                    new_lines, applied = apply_lenient_flang_fixups(
-                        cur_lines, stderr, target_source=cur_src
-                    )
-                    if not applied:
-                        break
-                    for tag in applied:
-                        if tag not in compat_fixups:
-                            compat_fixups.append(tag)
-                    cur_lines = new_lines
-                    scratch_src.write_text("\n".join(cur_lines) + "\n", encoding="utf-8")
-                    cur_src = scratch_src
-                    ok, stderr = run_flang_hlfir(
-                        flang_bin=flang_bin,
-                        intrinsic_dir=intrinsic_dir,
-                        mod_dir=mod_dir,
-                        include_dirs=include_dirs,
-                        defines=args.define,
-                        extra_flags=args.flang_flag,
-                        source=scratch_src,
-                        out_hlfir=out_hlfir,
-                        preprocessed=unit.preprocessed,
-                        emit_bytecode=args.bytecode,
-                        fir_opt_bin=fir_opt_bin,
-                        orig_source_dir=unit.path.parent,
-                        write_mod_dir=unit_write_mod_dir,
-                    )
-                    if ok:
-                        break
+            # Optional surgical lenient retry for legacy Fortran extensions (never touches src_dir):
+            #   - LOGICAL ==/.eq. -> .eqv., /=/.ne. -> .neqv.
+            #   - #error directives from unset vendor/license/platform macros
+            #   - CALL DATE_AND_TIME(VALUES=...) with array size < 8
+            #   - Implicit REAL->INTEGER conversions (`Must have INTEGER type, but is REAL(...)`)
+            compat_fixups: list[str] = []
+            if not ok and args.lenient_retry:
+                try:
+                    cur_lines = unit.path.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    cur_lines = []
+                if cur_lines:
+                    scratch_src = compat_dir / f"{safe_stem}{unit.path.suffix}"
+                    cur_src = unit.path
+                    for attempt in range(1, 7):
+                        new_lines, applied = apply_lenient_flang_fixups(
+                            cur_lines, stderr, target_source=cur_src
+                        )
+                        if not applied:
+                            break
+                        set_stage(unit.rel_path, f"lenient-retry #{attempt}")
+                        if debug:
+                            log_debug(
+                                f"{unit.rel_path}: lenient retry #{attempt} applying {','.join(applied)}"
+                            )
+                        for tag in applied:
+                            if tag not in compat_fixups:
+                                compat_fixups.append(tag)
+                        cur_lines = new_lines
+                        scratch_src.write_text("\n".join(cur_lines) + "\n", encoding="utf-8")
+                        cur_src = scratch_src
+                        ok, stderr = run_flang_hlfir(
+                            flang_bin=flang_bin,
+                            intrinsic_dir=intrinsic_dir,
+                            mod_dir=mod_dir,
+                            include_dirs=include_dirs,
+                            defines=args.define,
+                            extra_flags=args.flang_flag,
+                            source=scratch_src,
+                            out_hlfir=out_hlfir,
+                            preprocessed=unit.preprocessed,
+                            emit_bytecode=args.bytecode,
+                            fir_opt_bin=fir_opt_bin,
+                            orig_source_dir=unit.path.parent,
+                            write_mod_dir=unit_write_mod_dir,
+                            timeout_sec=timeout_sec,
+                            debug_cb=log_debug if debug else None,
+                        )
+                        if ok:
+                            break
 
-        final_artifact = (
-            out_hlfir.with_suffix(".hlfir.mlirbc")
-            if (args.bytecode and out_hlfir.with_suffix(".hlfir.mlirbc").is_file())
-            else out_hlfir
-        )
+            final_artifact = (
+                out_hlfir.with_suffix(".hlfir.mlirbc")
+                if (args.bytecode and out_hlfir.with_suffix(".hlfir.mlirbc").is_file())
+                else out_hlfir
+            )
+            artifact_bytes = final_artifact.stat().st_size if (ok and final_artifact.is_file()) else 0
 
-        log_path_str = ""
-        if not ok:
-            err_log = log_dir / f"{safe_stem}.err.log"
-            err_log.write_text(stderr, encoding="utf-8")
-            log_path_str = str(err_log)
+            log_path_str = ""
+            if not ok:
+                err_log = log_dir / f"{safe_stem}.err.log"
+                err_log.write_text(stderr, encoding="utf-8")
+                log_path_str = str(err_log)
 
-        if not ok and args.stub_on_failure and unit.defines and unit.rel_path not in secondary_dup_rels:
-            # Synthesize fallback stub .mod for failed modules so dependents still compile.
-            # Strategy 1: Keep full spec (including derived types WITH type-bound procedures and
-            #             generic interfaces) + body-stripped CONTAINS module procedure stubs.
-            # Strategy 2: Keep spec part without type-bound procedures + `external ::` decls.
-            # Strategy 3: Synthesize typed stub from downstream USE imports + parsed `type ::` names.
-            for mod in unit.defines:
-                fb_ok = False
-                iface_src = extract_module_interface_stub(mod, unit.path)
-                if iface_src:
-                    iface_path = stub_dir / f"fallback_iface_{mod}{unit.path.suffix}"
-                    iface_path.write_text(iface_src, encoding="utf-8")
-                    fb_ok, _ = run_flang_hlfir(
-                        flang_bin,
-                        intrinsic_dir,
-                        mod_dir,
-                        include_dirs,
-                        args.define,
-                        args.flang_flag,
-                        iface_path,
-                        stub_dir / f"fallback_iface_{mod}.stub.hlfir",
-                        preprocessed=unit.preprocessed,
-                        orig_source_dir=unit.path.parent,
-                    )
-                if not fb_ok:
-                    spec_src = extract_module_spec_stub(mod, unit.path)
-                    if spec_src:
-                        spec_path = stub_dir / f"fallback_spec_{mod}{unit.path.suffix}"
-                        spec_path.write_text(spec_src, encoding="utf-8")
+            if not ok and args.stub_on_failure and unit.defines and unit.rel_path not in secondary_dup_rels:
+                set_stage(unit.rel_path, "fallback-stub")
+                # Synthesize fallback stub .mod for failed modules so dependents still compile.
+                # Strategy 1: Keep full spec (including derived types WITH type-bound procedures and
+                #             generic interfaces) + body-stripped CONTAINS module procedure stubs.
+                # Strategy 2: Keep spec part without type-bound procedures + `external ::` decls.
+                # Strategy 3: Synthesize typed stub from downstream USE imports + parsed `type ::` names.
+                for mod in unit.defines:
+                    fb_ok = False
+                    iface_src = extract_module_interface_stub(mod, unit.path)
+                    if iface_src:
+                        iface_path = stub_dir / f"fallback_iface_{mod}{unit.path.suffix}"
+                        iface_path.write_text(iface_src, encoding="utf-8")
                         fb_ok, _ = run_flang_hlfir(
                             flang_bin,
                             intrinsic_dir,
@@ -689,78 +865,165 @@ def cmd_scan(args: argparse.Namespace) -> int:
                             include_dirs,
                             args.define,
                             args.flang_flag,
-                            spec_path,
-                            stub_dir / f"fallback_spec_{mod}.stub.hlfir",
+                            iface_path,
+                            stub_dir / f"fallback_iface_{mod}.stub.hlfir",
                             preprocessed=unit.preprocessed,
                             orig_source_dir=unit.path.parent,
+                            timeout_sec=timeout_sec,
+                            debug_cb=log_debug if debug else None,
                         )
-                if not fb_ok:
-                    fb_stub = generate_module_stub(
-                        mod, set(), unit_infos, stub_dir, failed_source=unit.path
-                    )
-                    run_flang_hlfir(
-                        flang_bin,
-                        intrinsic_dir,
-                        mod_dir,
-                        include_dirs,
-                        [],
-                        [],
-                        fb_stub.source_path,
-                        stub_dir / f"fallback_{mod}.stub.hlfir",
-                        preprocessed=False,
-                    )
+                    if not fb_ok:
+                        spec_src = extract_module_spec_stub(mod, unit.path)
+                        if spec_src:
+                            spec_path = stub_dir / f"fallback_spec_{mod}{unit.path.suffix}"
+                            spec_path.write_text(spec_src, encoding="utf-8")
+                            fb_ok, _ = run_flang_hlfir(
+                                flang_bin,
+                                intrinsic_dir,
+                                mod_dir,
+                                include_dirs,
+                                args.define,
+                                args.flang_flag,
+                                spec_path,
+                                stub_dir / f"fallback_spec_{mod}.stub.hlfir",
+                                preprocessed=unit.preprocessed,
+                                orig_source_dir=unit.path.parent,
+                                timeout_sec=timeout_sec,
+                                debug_cb=log_debug if debug else None,
+                            )
+                    if not fb_ok:
+                        fb_stub = generate_module_stub(
+                            mod, set(), unit_infos, stub_dir, failed_source=unit.path
+                        )
+                        run_flang_hlfir(
+                            flang_bin,
+                            intrinsic_dir,
+                            mod_dir,
+                            include_dirs,
+                            [],
+                            [],
+                            fb_stub.source_path,
+                            stub_dir / f"fallback_{mod}.stub.hlfir",
+                            preprocessed=False,
+                            timeout_sec=timeout_sec,
+                            debug_cb=log_debug if debug else None,
+                        )
 
-        local_errs = extract_local_flang_errors(stderr) if not ok else []
-        return {
-            "unit_id": uid,
-            "source_path": str(unit.path),
-            "rel_path": unit.rel_path,
-            "hlfir_path": str(final_artifact) if ok else "",
-            "modules_defined": unit.defines,
-            "modules_used": [u.module for u in unit.uses if not u.intrinsic],
-            "status": "ok" if ok else "failed",
-            "compat_fixups": compat_fixups,
-            "log_path": log_path_str,
-            "local_errors": local_errs,
-            "error_summary": stderr.splitlines()[:8] if not ok else [],
-            "sanitized_errors": sanitize_flang_stderr(stderr) if not ok else [],
-        }
+            elapsed = time.monotonic() - t0
+            local_errs = extract_local_flang_errors(stderr) if not ok else []
+            return {
+                "unit_id": uid,
+                "source_path": str(unit.path),
+                "rel_path": unit.rel_path,
+                "hlfir_path": str(final_artifact) if ok else "",
+                "modules_defined": unit.defines,
+                "modules_used": [u.module for u in unit.uses if not u.intrinsic],
+                "status": "ok" if ok else "failed",
+                "compat_fixups": compat_fixups,
+                "elapsed_sec": round(elapsed, 3),
+                "artifact_bytes": artifact_bytes,
+                "log_path": log_path_str,
+                "local_errors": local_errs,
+                "error_summary": stderr.splitlines()[:8] if not ok else [],
+                "sanitized_errors": sanitize_flang_stderr(stderr) if not ok else [],
+            }
+        finally:
+            clear_active(unit.rel_path)
 
     fixed_via_lenient = 0
+    last_progress_time = time.monotonic()
+    progress_every = max(1, min(10, total_units // 20)) if total_units > 20 else 5
+
     for level_idx, level in enumerate(dag.levels):
         assigned = []
         for unit in level:
             unit_counter += 1
             assigned.append((unit, f"tu_{unit_counter:04d}"))
         workers = min(max(1, args.jobs), len(assigned))
+        log_out(
+            f"[fua-extract] Level {level_idx + 1}/{len(dag.levels)}: "
+            f"compiling {len(assigned)} unit(s) with {workers} worker(s) ..."
+        )
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(compile_one, u, uid) for u, uid in assigned]
-            for fut in futs:
-                rec = fut.result()
-                manifest_units.append(rec)
-                if rec["status"] == "ok":
-                    succeeded += 1
-                    if rec["compat_fixups"]:
-                        fixed_via_lenient += 1
-                        if not args.quiet:
-                            print(
-                                f"[fua-extract] OK (lenient: {','.join(rec['compat_fixups'])}) "
+            pending = {pool.submit(compile_one, u, uid) for u, uid in assigned}
+            wait_timeout = heartbeat_sec if (heartbeat_sec and heartbeat_sec > 0) else None
+            while pending:
+                done_set, pending = concurrent.futures.wait(
+                    pending,
+                    timeout=wait_timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if not done_set:
+                    # Heartbeat: show which unit(s) are currently running and for how long!
+                    now = time.monotonic()
+                    with active_lock:
+                        snap = sorted(
+                            (now - st, rel, stage)
+                            for rel, (st, stage) in active_units.items()
+                        )
+                    snap.reverse()
+                    active_str = ", ".join(
+                        f"{rel} [{stage}, {el:.0f}s]" for el, rel, stage in snap[:6]
+                    )
+                    if len(snap) > 6:
+                        active_str += f", +{len(snap) - 6} more"
+                    log_out(
+                        f"[fua-extract] ... still running ({completed}/{total_units} done, "
+                        f"{len(snap)} active): {active_str}"
+                    )
+                    continue
+
+                for fut in done_set:
+                    rec = fut.result()
+                    manifest_units.append(rec)
+                    completed += 1
+                    el = float(rec.get("elapsed_sec", 0.0))
+                    sz = int(rec.get("artifact_bytes", 0))
+                    if rec["status"] == "ok":
+                        succeeded += 1
+                        if rec["compat_fixups"]:
+                            fixed_via_lenient += 1
+                            log_out(
+                                f"[fua-extract] [{completed}/{total_units}] OK "
+                                f"(lenient: {','.join(rec['compat_fixups'])}, {el:.1f}s, {_format_size(sz)}) "
                                 f"{rec['rel_path']}"
                             )
-                else:
-                    failed += 1
-                    if not args.quiet:
+                        elif verbose:
+                            log_out(
+                                f"[fua-extract] [{completed}/{total_units}] OK "
+                                f"({el:.1f}s, {_format_size(sz)}) {rec['rel_path']}"
+                            )
+                        else:
+                            now = time.monotonic()
+                            if (
+                                completed == total_units
+                                or completed % progress_every == 0
+                                or (now - last_progress_time) >= 5.0
+                            ):
+                                last_progress_time = now
+                                log_out(
+                                    f"[fua-extract] Progress: {completed}/{total_units} "
+                                    f"({succeeded} ok, {failed} failed, {now - t_total:.1f}s elapsed)"
+                                )
+                    else:
+                        failed += 1
                         if args.redact_stderr:
                             summary_str = "; ".join(rec["sanitized_errors"][:2]) or "flang error"
-                            sys.stderr.write(f"[fua-extract] FAILED {rec['rel_path']}: {summary_str}\n")
+                            log_err(
+                                f"[fua-extract] [{completed}/{total_units}] "
+                                f"FAILED {rec['rel_path']}: {summary_str}"
+                            )
                         else:
                             summary_str = "; ".join(rec["local_errors"][:2]) or (
                                 "; ".join(rec["sanitized_errors"][:2]) or "flang error"
                             )
                             log_hint = f" (log: {rec['log_path']})" if rec["log_path"] else ""
-                            sys.stderr.write(
-                                f"[fua-extract] FAILED {rec['rel_path']}: {summary_str}{log_hint}\n"
+                            log_err(
+                                f"[fua-extract] [{completed}/{total_units}] "
+                                f"FAILED {rec['rel_path']}: {summary_str}{log_hint}"
                             )
+
+    manifest_units.sort(key=lambda r: str(r["unit_id"]))
 
     manifest = {
         "schema_version": 1,
@@ -787,6 +1050,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             "failed": failed,
             "lenient_fixed": fixed_via_lenient,
             "stubbed_modules": len(generated_stubs),
+            "elapsed_sec": round(time.monotonic() - t_total, 2),
         },
     }
 
@@ -795,10 +1059,12 @@ def cmd_scan(args: argparse.Namespace) -> int:
     lenient_note = f", {fixed_via_lenient} lenient-fixed" if fixed_via_lenient else ""
     print(
         f"[fua-extract] Extracted {succeeded}/{len(manifest_units)} units "
-        f"({failed} failed{lenient_note}, {len(generated_stubs)} external stubs) -> {manifest_path}"
+        f"({failed} failed{lenient_note}, {len(generated_stubs)} external stubs, "
+        f"{time.monotonic() - t_total:.1f}s) -> {manifest_path}",
+        flush=True,
     )
-    if failed > 0 and not args.quiet:
-        print(f"[fua-extract] Full Flang stderr logs saved under {log_dir}")
+    if failed > 0 and not quiet:
+        print(f"[fua-extract] Full Flang stderr logs saved under {log_dir}", flush=True)
     return 0 if succeeded > 0 else 1
 
 
@@ -907,6 +1173,14 @@ def main() -> int:
                         help="Disable lenient legacy compatibility retry")
     p_scan.add_argument("--redact-stderr", action="store_true",
                         help="Print redacted <ID>/<STR> diagnostics to local terminal instead of real Flang errors")
+    p_scan.add_argument("--timeout", type=float, default=300.0,
+                        help="Per-unit Flang/bytecode compilation timeout in seconds (default: 300; 0 to disable)")
+    p_scan.add_argument("--heartbeat", type=float, default=15.0,
+                        help="Print active in-flight units every N seconds when no unit finishes (default: 15; 0 to disable)")
+    p_scan.add_argument("-v", "--verbose", action="store_true",
+                        help="Print per-unit progress, elapsed time, and artifact sizes")
+    p_scan.add_argument("--debug", action="store_true",
+                        help="Enable verbose mode plus exact flang/fua-opt command lines and DAG details")
     p_scan.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     p_scan.add_argument("-q", "--quiet", action="store_true")
     p_scan.set_defaults(func=cmd_scan)

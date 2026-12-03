@@ -417,6 +417,56 @@ def main() -> int:
         ):
             assert_true(forbidden not in bundle, f"zero-leak bundle check: '{forbidden}' absent")
 
+        # Verify --debug mode & >64 KB Flang stderr pipe-deadlock regression!
+        # Previously, >64 KB of Flang stderr filled the OS stderr PIPE while Python
+        # waited on fua-opt.communicate(), causing a permanent 3-way deadlock.
+        flood_src_dir = tmp / "flood_src"
+        flood_ext_dir = tmp / "flood_extract"
+        flood_src_dir.mkdir(parents=True)
+        flood_lines = ["subroutine many_errors()", "  implicit none"]
+        for k in range(700):
+            flood_lines.append(f"  missing_sym_{k:04d} = {k}")
+        flood_lines.append("end subroutine many_errors\n")
+        (flood_src_dir / "stderr_flood.f90").write_text("\n".join(flood_lines), encoding="utf-8")
+        (flood_src_dir / "tiny_ok.f90").write_text(
+            "subroutine tiny_ok(n, a)\n  integer :: n, i\n  real(8) :: a(n)\n"
+            "  do i = 1, n\n    a(i) = 1.0d0\n  end do\nend subroutine\n",
+            encoding="utf-8",
+        )
+        flood_cmd = [
+            sys.executable,
+            args.fua_extract,
+            "scan",
+            str(flood_src_dir),
+            "--out-dir",
+            str(flood_ext_dir),
+            "--fua-opt",
+            args.fua_opt,
+            "--debug",
+            "--timeout",
+            "30",
+            "-j",
+            "2",
+        ]
+        if args.flang_root:
+            flood_cmd += ["--flang-root", args.flang_root]
+        p_flood = subprocess.run(flood_cmd, capture_output=True, text=True, timeout=30)
+        assert_true(
+            p_flood.returncode == 0,
+            f"stderr-flood (>64 KB) + --debug scan completed without pipe deadlock (rc={p_flood.returncode})",
+        )
+        flood_log = flood_ext_dir / "logs" / "stderr_flood.f90.err.log"
+        assert_true(
+            flood_log.is_file() and flood_log.stat().st_size > 65536,
+            f"captured >64 KB Flang stderr without deadlock (got {flood_log.stat().st_size if flood_log.is_file() else 0} bytes)",
+        )
+        assert_true(
+            "[fua-extract DEBUG] exec:" in p_flood.stderr
+            and "Level 1/" in p_flood.stdout
+            and "tiny_ok.f90" in p_flood.stdout,
+            "--debug prints flang/fua-opt command lines and live per-unit progress",
+        )
+
     print("FUA-EXTRACT RESILIENCE TEST PASSED!")
     return 0
 
