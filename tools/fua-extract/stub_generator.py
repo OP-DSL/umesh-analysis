@@ -80,6 +80,42 @@ module mpi
 end module mpi
 """
 
+CURATED_MPIF_H = """\
+      integer, parameter :: MPI_COMM_WORLD = 0, MPI_COMM_NULL = -1
+      integer, parameter :: MPI_COMM_SELF = 1, MPI_SUCCESS = 0
+      integer, parameter :: MPI_PROC_NULL = -2, MPI_ANY_SOURCE = -1
+      integer, parameter :: MPI_ANY_TAG = -1, MPI_UNDEFINED = -32766
+      integer, parameter :: MPI_REQUEST_NULL = 0, MPI_DATATYPE_NULL = 0
+      integer, parameter :: MPI_OP_NULL = 0, MPI_INFO_NULL = 0
+      integer, parameter :: MPI_GROUP_NULL = 0, MPI_ERRHANDLER_NULL = 0
+      integer, parameter :: MPI_STATUS_SIZE = 5, MPI_SOURCE = 1
+      integer, parameter :: MPI_TAG = 2, MPI_ERROR = 3
+      integer, parameter :: MPI_INTEGER = 1, MPI_INTEGER1 = 1
+      integer, parameter :: MPI_INTEGER2 = 1, MPI_INTEGER4 = 1
+      integer, parameter :: MPI_INTEGER8 = 2, MPI_REAL = 3
+      integer, parameter :: MPI_REAL4 = 3, MPI_REAL8 = 4
+      integer, parameter :: MPI_REAL16 = 4, MPI_DOUBLE_PRECISION = 4
+      integer, parameter :: MPI_LOGICAL = 5, MPI_CHARACTER = 6
+      integer, parameter :: MPI_COMPLEX = 9, MPI_DOUBLE_COMPLEX = 10
+      integer, parameter :: MPI_BYTE = 7, MPI_PACKED = 8
+      integer, parameter :: MPI_SUM = 1, MPI_MIN = 2, MPI_MAX = 3
+      integer, parameter :: MPI_PROD = 4, MPI_LAND = 5, MPI_LOR = 6
+      integer, parameter :: MPI_LXOR = 7, MPI_BAND = 8, MPI_BOR = 9
+      integer, parameter :: MPI_BXOR = 10, MPI_MINLOC = 11
+      integer, parameter :: MPI_MAXLOC = 12, MPI_REPLACE = 13
+      integer, parameter :: MPI_ADDRESS_KIND = 8, MPI_OFFSET_KIND = 8
+      integer, parameter :: MPI_COUNT_KIND = 8, MPI_BOTTOM = 0
+      integer, parameter :: MPI_IN_PLACE = 0, MPI_THREAD_SINGLE = 0
+      integer, parameter :: MPI_THREAD_FUNNELED = 1
+      integer, parameter :: MPI_THREAD_SERIALIZED = 2
+      integer, parameter :: MPI_THREAD_MULTIPLE = 3
+      integer, parameter :: MPI_MAX_PROCESSOR_NAME = 256
+      integer, parameter :: MPI_MAX_ERROR_STRING = 512
+      integer :: MPI_STATUS_IGNORE(MPI_STATUS_SIZE)
+      integer :: MPI_STATUSES_IGNORE(MPI_STATUS_SIZE, 1)
+      double precision, external :: mpi_wtime, mpi_wtick
+"""
+
 CURATED_SILO_INC = """\
       integer, parameter :: DB_CLOBBER = 0, DB_NOCLOBBER = 1
       integer, parameter :: DB_PDB = 0, DB_HDF5 = 1, DB_LOCAL = 0
@@ -738,9 +774,16 @@ def generate_missing_include_stubs(
             ):
                 search_dir.mkdir(parents=True, exist_ok=True)
                 extra_search_dirs.append(search_dir)
-            if Path(inc).name.lower() == "silo.inc":
+            inc_low = Path(inc).name.lower()
+            if inc_low == "silo.inc":
                 out_path.write_text(CURATED_SILO_INC, encoding="utf-8")
+            elif inc_low == "mpif.h":
+                out_path.write_text(CURATED_MPIF_H, encoding="utf-8")
             else:
+                sys.stderr.write(
+                    f"warning: created empty stub for missing INCLUDE '{inc}' "
+                    f"(referenced by {unit.rel_path}); pass -I <dir> if it exists outside source root\n"
+                )
                 out_path.write_text("! Auto-generated empty include stub by fua-extract\n", encoding="utf-8")
             created.append(out_path)
     return created

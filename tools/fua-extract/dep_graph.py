@@ -45,6 +45,9 @@ RE_USE = re.compile(
 RE_INCLUDE = re.compile(
     r"""^\s*(?:#\s*)?include\s+['"<]([^'">]+)['">]""", re.IGNORECASE
 )
+RE_CPP_DIRECTIVE = re.compile(
+    r"^\s*#\s*(?:include|define|ifdef|ifndef|if\s+!?\s*defined)\b", re.IGNORECASE
+)
 
 
 @dataclass
@@ -233,6 +236,11 @@ def scan_source_file(
 ) -> SourceUnitInfo:
     text = path.read_text(encoding="utf-8", errors="replace")
     preprocessed = force_cpp or (path.suffix in PREPROCESSED_EXTS)
+    if not preprocessed:
+        for raw_ln in text.splitlines():
+            if RE_CPP_DIRECTIVE.match(raw_ln):
+                preprocessed = True
+                break
     lines = active_lines_after_simple_cpp(text, defines, preprocessed)
     stmts = join_free_form_continuations(lines)
 
@@ -335,6 +343,227 @@ def discover_sources(
                 continue
             found.append(path)
     return found
+
+
+def _scan_header_uses_and_includes(
+    header_path: Path, defines: set[str]
+) -> tuple[list[UseImport], list[str]]:
+    """Extract USE imports and nested INCLUDE/#include targets from a header/include file."""
+    try:
+        text = header_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [], []
+    lines = active_lines_after_simple_cpp(text, defines, apply_cpp=True)
+    stmts = join_free_form_continuations(lines)
+    seen_uses: dict[str, UseImport] = {}
+    includes: list[str] = []
+    seen_inc: set[str] = set()
+    for stmt in stmts:
+        if m := RE_USE.match(stmt):
+            nature = (m.group(1) or "").lower()
+            mod = m.group(2).lower()
+            rest = m.group(3) or ""
+            is_intrinsic = nature == "intrinsic" or mod in INTRINSIC_MODULES
+            only_syms: list[str] = []
+            only_match = re.search(r"\bonly\s*:(.*)", rest, re.IGNORECASE)
+            if only_match:
+                for item in only_match.group(1).split(","):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    if "=>" in item:
+                        _, rhs = item.split("=>", 1)
+                        sym = rhs.strip().lower()
+                    else:
+                        sym = item.strip().lower()
+                    if sym and re.match(r"^[a-z_]\w*$", sym):
+                        only_syms.append(sym)
+            if mod in seen_uses:
+                seen_uses[mod].only_symbols.extend(only_syms)
+            else:
+                seen_uses[mod] = UseImport(
+                    module=mod, intrinsic=is_intrinsic, only_symbols=only_syms
+                )
+        elif m := RE_INCLUDE.match(stmt):
+            inc = m.group(1)
+            if inc not in seen_inc:
+                seen_inc.add(inc)
+                includes.append(inc)
+    # Also pick up any raw #include targets across inactive #ifdef branches so real
+    # in-tree include dirs are still discovered when macros come from headers.
+    for raw_ln in text.splitlines():
+        if m := RE_INCLUDE.match(raw_ln):
+            inc = m.group(1)
+            if inc not in seen_inc:
+                seen_inc.add(inc)
+                includes.append(inc)
+    return list(seen_uses.values()), includes
+
+
+def discover_in_tree_include_dirs(
+    src_dir: Path,
+    units: list[SourceUnitInfo],
+    user_include_dirs: Iterable[Path] = (),
+    defines: set[str] | None = None,
+    excludes: Iterable[str] = (),
+) -> tuple[list[Path], dict[str, list[Path]]]:
+    """Auto-discover directories inside `src_dir` that satisfy `#include`/`INCLUDE`
+    directives not already found in `unit.path.parent` or `user_include_dirs`.
+
+    Also transitively scans resolved headers for nested `#include`s and `USE`
+    imports, merging discovered `USE`s into each parent `SourceUnitInfo` so the
+    module dependency DAG orders modules used inside `.h`/`.inc` files correctly.
+
+    Returns (global_auto_dirs, per_unit_dirs_by_rel_path).
+    """
+    src_root = src_dir.resolve()
+    u_inc_dirs = [Path(d).resolve() for d in user_include_dirs]
+    def_set = defines or set()
+    exclude_patterns = list(excludes)
+    skip_dirs = {".git", ".svn", ".hg", "__pycache__"}
+
+    def is_excluded(path: Path, rel: str) -> bool:
+        return any(
+            path.match(pat) or Path(rel).match(pat) or pat in rel
+            for pat in exclude_patterns
+        )
+
+    files_by_name: dict[str, list[Path]] = defaultdict(list)
+    for root_str, dirnames, filenames in os.walk(src_root):
+        root_path = Path(root_str)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in skip_dirs:
+                continue
+            dp = root_path / d
+            drel = str(dp.relative_to(src_root))
+            if is_excluded(dp, drel):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fp = root_path / fname
+            rel = str(fp.relative_to(src_root))
+            if is_excluded(fp, rel):
+                continue
+            files_by_name[fname].append(fp.resolve())
+
+    preferred_dir_names = {"include", "inc", "common", "headers", "header", "shared", "src"}
+
+    def common_prefix_len(a: Path, b: Path) -> int:
+        n = 0
+        for pa, pb in zip(a.parts, b.parts):
+            if pa == pb:
+                n += 1
+            else:
+                break
+        return n
+
+    def match_in_tree(inc: str, requester_dir: Path) -> tuple[Path, Path] | None:
+        if not inc or "\x00" in inc or inc.startswith("/"):
+            return None
+        parts = [p for p in inc.split("/") if p not in ("", ".")]
+        if not parts or any(p == ".." for p in parts):
+            return None
+        cands = files_by_name.get(parts[-1])
+        if not cands:
+            return None
+        tail = tuple(parts)
+        matched: list[tuple[Path, Path]] = []
+        for cand in cands:
+            if len(cand.parts) >= len(tail) and cand.parts[-len(tail) :] == tail:
+                search_dir = cand.parents[len(tail) - 1]
+                try:
+                    search_dir.relative_to(src_root)
+                except ValueError:
+                    continue
+                matched.append((cand, search_dir))
+        if not matched:
+            return None
+        # Prefer closest common ancestor to requester_dir, then standard include dir names.
+        matched.sort(
+            key=lambda item: (
+                -common_prefix_len(item[1], requester_dir),
+                0 if item[1].name.lower() in preferred_dir_names else 1,
+                len(item[1].parts),
+                str(item[1]),
+            )
+        )
+        return matched[0]
+
+    header_cache: dict[Path, tuple[list[UseImport], list[str]]] = {}
+    global_dirs: list[Path] = []
+    global_seen: set[Path] = set(u_inc_dirs)
+    per_unit_dirs: dict[str, list[Path]] = {}
+
+    for unit in units:
+        # Collect active includes + any raw #include directives across #ifdef branches
+        raw_incs: list[str] = list(unit.includes)
+        try:
+            for ln in unit.path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if m := RE_INCLUDE.match(ln):
+                    if m.group(1) not in raw_incs:
+                        raw_incs.append(m.group(1))
+        except OSError:
+            pass
+        if not raw_incs:
+            continue
+
+        unit_dirs: list[Path] = []
+        unit_seen: set[Path] = {unit.path.parent.resolve(), *u_inc_dirs}
+        existing_uses = {u.module: u for u in unit.uses}
+        visited_headers: set[Path] = {unit.path.resolve()}
+        queue: deque[tuple[Path, str, int]] = deque(
+            (unit.path.parent.resolve(), inc, 0) for inc in raw_incs
+        )
+
+        while queue:
+            req_dir, inc, depth = queue.popleft()
+            if depth > 8 or not inc or "\x00" in inc:
+                continue
+            resolved: Path | None = None
+            # 1. Check requester dir, unit dir, user -I dirs, and already-found unit dirs
+            for d in [req_dir, unit.path.parent.resolve(), *u_inc_dirs, *unit_dirs]:
+                cand = d / inc
+                if cand.is_file():
+                    resolved = cand.resolve()
+                    break
+            # 2. Search anywhere under src_root
+            if resolved is None:
+                hit = match_in_tree(inc, req_dir)
+                if hit is not None:
+                    resolved, search_dir = hit
+                    if search_dir not in unit_seen:
+                        unit_seen.add(search_dir)
+                        unit_dirs.append(search_dir)
+                    if search_dir not in global_seen:
+                        global_seen.add(search_dir)
+                        global_dirs.append(search_dir)
+            if resolved is None or resolved in visited_headers:
+                continue
+            visited_headers.add(resolved)
+            # Propagate USE imports and nested includes from the resolved header
+            if resolved not in header_cache:
+                header_cache[resolved] = _scan_header_uses_and_includes(resolved, def_set)
+            h_uses, h_incs = header_cache[resolved]
+            for use in h_uses:
+                if use.module in existing_uses:
+                    existing_uses[use.module].only_symbols.extend(use.only_symbols)
+                else:
+                    merged = UseImport(
+                        module=use.module,
+                        intrinsic=use.intrinsic,
+                        only_symbols=list(use.only_symbols),
+                    )
+                    existing_uses[use.module] = merged
+                    unit.uses.append(merged)
+            for n_inc in h_incs:
+                queue.append((resolved.parent, n_inc, depth + 1))
+
+        if unit_dirs:
+            per_unit_dirs[unit.rel_path] = unit_dirs
+
+    return global_dirs, per_unit_dirs
 
 
 @dataclass

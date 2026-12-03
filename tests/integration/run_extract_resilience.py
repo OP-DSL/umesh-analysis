@@ -467,6 +467,90 @@ def main() -> int:
             "--debug prints flang/fua-opt command lines and live per-unit progress",
         )
 
+        # Verify automatic in-tree #include directory discovery (without passing -I),
+        # transitive USE propagation from a .h header, nested #include, lowercase .f90
+        # with #include, and curated mpif.h stub!
+        inc_root = tmp / "inc_proj"
+        inc_ext = tmp / "inc_extract"
+        (inc_root / "src" / "include").mkdir(parents=True)
+        (inc_root / "src" / "common").mkdir(parents=True)
+        (inc_root / "src" / "jm51").mkdir(parents=True)
+        (inc_root / "src" / "common" / "mod_solver_params.f90").write_text(
+            "module mod_solver_params\n"
+            "  implicit none\n"
+            "  integer, parameter :: wp = 8\n"
+            "end module mod_solver_params\n",
+            encoding="utf-8",
+        )
+        (inc_root / "src" / "common" / "nested_vars.h").write_text(
+            "  character(len=64) :: cfxyzfile\n",
+            encoding="utf-8",
+        )
+        (inc_root / "src" / "include" / "solver_vars.h").write_text(
+            "  use mod_solver_params, only: wp\n"
+            "  implicit none\n"
+            "  integer :: ncycle\n"
+            "#include \"nested_vars.h\"\n",
+            encoding="utf-8",
+        )
+        # Uppercase .F90 in a sibling subdirectory using #include without -I
+        (inc_root / "src" / "jm51" / "steady_solver.F90").write_text(
+            "subroutine steady_step(nel, rho, p)\n"
+            "#include \"solver_vars.h\"\n"
+            "  include 'mpif.h'\n"
+            "  integer, intent(in) :: nel\n"
+            "  real(wp), intent(in) :: rho(nel)\n"
+            "  real(wp), intent(out) :: p(nel)\n"
+            "  integer :: i, comm\n"
+            "  ncycle = 1\n"
+            "  cfxyzfile = 'mesh.xyz'\n"
+            "  comm = MPI_COMM_WORLD\n"
+            "  do i = 1, nel\n"
+            "    p(i) = rho(i) * real(ncycle + comm, wp)\n"
+            "  end do\n"
+            "end subroutine steady_step\n",
+            encoding="utf-8",
+        )
+        # Lowercase .f90 using #include (auto-detects -cpp without needing --cpp!)
+        (inc_root / "src" / "jm51" / "lower_cpp.f90").write_text(
+            "subroutine lower_cpp_sub()\n"
+            "#include \"solver_vars.h\"\n"
+            "  ncycle = 2\n"
+            "  cfxyzfile = 'out.xyz'\n"
+            "end subroutine lower_cpp_sub\n",
+            encoding="utf-8",
+        )
+        inc_cmd = [
+            sys.executable,
+            args.fua_extract,
+            "scan",
+            str(inc_root),
+            "--out-dir",
+            str(inc_ext),
+            "--fua-opt",
+            args.fua_opt,
+            "-j",
+            "2",
+        ]
+        if args.flang_root:
+            inc_cmd += ["--flang-root", args.flang_root]
+        p_inc = subprocess.run(inc_cmd, capture_output=True, text=True, timeout=30)
+        assert_true(
+            p_inc.returncode == 0,
+            f"multi-dir #include auto-discovery scan succeeded (rc={p_inc.returncode})\nSTDOUT:\n{p_inc.stdout}\nSTDERR:\n{p_inc.stderr}",
+        )
+        inc_manifest = json.loads((inc_ext / "project.fua.json").read_text(encoding="utf-8"))
+        assert_true(
+            inc_manifest["stats"]["succeeded"] == 3 and inc_manifest["stats"]["failed"] == 0,
+            f"all 3 units (including nested #include, transitive USE in .h, lowercase .f90 #include, mpif.h) compiled cleanly (got {inc_manifest['stats']})",
+        )
+        assert_true(
+            "Auto-discovered" in p_inc.stdout
+            and not (inc_ext / "stubs" / "solver_vars.h").exists()
+            and not (inc_ext / "stubs" / "nested_vars.h").exists(),
+            "real in-tree headers were used (no empty stubs generated for them)",
+        )
+
     print("FUA-EXTRACT RESILIENCE TEST PASSED!")
     return 0
 

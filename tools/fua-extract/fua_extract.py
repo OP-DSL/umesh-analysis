@@ -21,6 +21,7 @@ from typing import Callable
 from dep_graph import (
     SourceUnitInfo,
     build_dependency_graph,
+    discover_in_tree_include_dirs,
     discover_sources,
     filter_included_fragments,
     scan_declared_names,
@@ -722,8 +723,27 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if verbose and len(sources) >= 100 and (idx_s % 100 == 0 or idx_s == len(sources)):
             log_out(f"[fua-extract] Scanned dependencies: {idx_s}/{len(sources)} files ...")
 
+    auto_include_dirs, per_unit_auto_dirs = discover_in_tree_include_dirs(
+        src_dir,
+        unit_infos,
+        user_include_dirs=user_include_dirs,
+        defines=define_names,
+        excludes=args.exclude,
+    )
+    if auto_include_dirs:
+        rel_inc = [
+            str(d.relative_to(src_dir)) if d != src_dir else "."
+            for d in auto_include_dirs
+        ]
+        log_out(
+            f"[fua-extract] Auto-discovered {len(auto_include_dirs)} in-tree include dir(s): "
+            + ", ".join(rel_inc[:8])
+            + (f", ... (+{len(rel_inc) - 8} more)" if len(rel_inc) > 8 else "")
+        )
+
+    known_include_dirs = user_include_dirs + auto_include_dirs
     if not args.keep_included:
-        unit_infos, skipped_inc = filter_included_fragments(unit_infos, user_include_dirs)
+        unit_infos, skipped_inc = filter_included_fragments(unit_infos, known_include_dirs)
         if skipped_inc:
             log_out(f"[fua-extract] Skipped {skipped_inc} Fortran INCLUDE fragment(s)")
     dag = build_dependency_graph(unit_infos)
@@ -765,9 +785,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     inc_stub_search_dirs: list[Path] = []
     created_inc_stubs = generate_missing_include_stubs(
-        unit_infos, user_include_dirs, stub_dir, extra_search_dirs=inc_stub_search_dirs
+        unit_infos, known_include_dirs, stub_dir, extra_search_dirs=inc_stub_search_dirs
     )
-    include_dirs = user_include_dirs + [stub_dir] + inc_stub_search_dirs
+    include_dirs = known_include_dirs + [stub_dir] + inc_stub_search_dirs
 
     generated_stubs: list[GeneratedStub] = []
     if args.auto_stubs and dag.external_modules:
@@ -822,6 +842,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
         unit_write_mod_dir = (
             out_dir / "dup_mods" / safe_stem if unit.rel_path in secondary_dup_rels else mod_dir
         )
+        unit_inc_dirs: list[Path] = []
+        seen_uinc: set[Path] = set()
+        for d in [
+            *user_include_dirs,
+            *per_unit_auto_dirs.get(unit.rel_path, ()),
+            *auto_include_dirs,
+            stub_dir,
+            *inc_stub_search_dirs,
+        ]:
+            if d not in seen_uinc:
+                seen_uinc.add(d)
+                unit_inc_dirs.append(d)
         set_stage(unit.rel_path, "flang")
         if debug:
             log_debug(f"START {uid} {unit.rel_path}")
@@ -830,7 +862,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 flang_bin=flang_bin,
                 intrinsic_dir=intrinsic_dir,
                 mod_dir=mod_dir,
-                include_dirs=include_dirs,
+                include_dirs=unit_inc_dirs,
                 defines=args.define,
                 extra_flags=args.flang_flag,
                 source=unit.path,
@@ -878,7 +910,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                             flang_bin=flang_bin,
                             intrinsic_dir=intrinsic_dir,
                             mod_dir=mod_dir,
-                            include_dirs=include_dirs,
+                            include_dirs=unit_inc_dirs,
                             defines=args.define,
                             extra_flags=args.flang_flag,
                             source=scratch_src,
@@ -924,7 +956,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                             flang_bin,
                             intrinsic_dir,
                             mod_dir,
-                            include_dirs,
+                            unit_inc_dirs,
                             args.define,
                             args.flang_flag,
                             iface_path,
@@ -943,7 +975,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                                 flang_bin,
                                 intrinsic_dir,
                                 mod_dir,
-                                include_dirs,
+                                unit_inc_dirs,
                                 args.define,
                                 args.flang_flag,
                                 spec_path,
@@ -961,7 +993,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                             flang_bin,
                             intrinsic_dir,
                             mod_dir,
-                            include_dirs,
+                            unit_inc_dirs,
                             [],
                             [],
                             fb_stub.source_path,
