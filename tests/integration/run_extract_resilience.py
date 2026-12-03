@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Integration test for fua-extract local diagnostics, lenient legacy retry,
-spec-preserving fallback module stubs, duplicate module safety, and zero-leak redaction."""
+"""Integration test for fua-extract local diagnostics, lenient legacy retry
+(LOGICAL ==, #error, short DATE_AND_TIME, implicit REAL->INT), interface/TBP-preserving
+fallback module stubs, duplicate module safety, and zero-leak redaction."""
 
 from __future__ import annotations
 
@@ -70,29 +71,77 @@ contains
 end module mod_license_guard
 """
 
-MOD_BROKEN_GRAD = """\
-module mod_broken_grad
+MOD_REAL_INDEX_GRAD = """\
+module mod_real_index_grad
   implicit none
-  type :: secret_grad_t
-    integer :: n = 0
-    real(8), allocatable :: gx(:)
+  integer, parameter :: ikind = 4, rkind = 8
+  type grad_type
+    integer(ikind) :: ndim
+    integer(ikind) :: mdim
+    real(rkind), allocatable :: dx(:,:)
+    real(rkind), allocatable :: dy(:,:)
+    real(rkind), allocatable :: dz(:,:)
   contains
-    procedure :: init => grad_init
-  end type secret_grad_t
+    procedure :: init => initializegrad_type
+    procedure :: zero => zerograd_type
+    procedure :: free => freegrad_type
+  end type grad_type
 contains
-  subroutine grad_init(this)
-    class(secret_grad_t), intent(inout) :: this
-    this%n = 1
-  end subroutine grad_init
+  subroutine initializegrad_type(this, n, m)
+    class(grad_type), intent(inout) :: this
+    integer(ikind), intent(in) :: n, m
+    real(4) :: rn, rm
+    rn = real(n)
+    rm = real(m)
+    this%ndim = n
+    this%mdim = m
+    allocate(this%dx(rn, rm))
+    this%dx(rn, rm) = 0.0d0
+  end subroutine initializegrad_type
 
-  subroutine grad_compute(a, n)
-    integer, intent(in) :: n
-    integer, intent(inout) :: a(n)
-    real(4) :: bad_real_idx
-    bad_real_idx = 1.0
-    a(bad_real_idx) = 42
-  end subroutine grad_compute
-end module mod_broken_grad
+  subroutine zerograd_type(this)
+    class(grad_type), intent(inout) :: this
+    if (allocated(this%dx)) this%dx = 0.0d0
+  end subroutine zerograd_type
+
+  subroutine freegrad_type(this)
+    class(grad_type), intent(inout) :: this
+    if (allocated(this%dx)) deallocate(this%dx)
+  end subroutine freegrad_type
+end module mod_real_index_grad
+"""
+
+MOD_BROKEN_TBP = """\
+module mod_broken_tbp
+  implicit none
+  type secret_broken_tbp_t
+    integer :: ndim = 0
+    real(8), allocatable :: gx(:,:)
+  contains
+    procedure :: init => init_broken_tbp
+    procedure :: zero => zero_broken_tbp
+    procedure :: free => free_broken_tbp
+  end type secret_broken_tbp_t
+contains
+  subroutine init_broken_tbp(this, n, m)
+    class(secret_broken_tbp_t), intent(inout) :: this
+    integer, intent(in) :: n, m
+    real(8) :: value
+    value = 0.0d0
+    this%ndim = n + m
+    unknown_secret_var = 42
+  end subroutine init_broken_tbp
+
+  subroutine zero_broken_tbp(this)
+    class(secret_broken_tbp_t), intent(inout) :: this
+    this%ndim = 0
+  end subroutine zero_broken_tbp
+
+  subroutine free_broken_tbp(this)
+    class(secret_broken_tbp_t), intent(inout) :: this
+    if (allocated(this%gx)) deallocate(this%gx)
+  end subroutine free_broken_tbp
+end module mod_broken_tbp
 """
 
 MOD_DUP_A = """\
@@ -117,7 +166,8 @@ DOWNSTREAM_USER = """\
 module mod_downstream_user
   use mod_legacy_logical, only: secret_cell_t, check_flags
   use mod_license_guard, only: secret_lic_ok
-  use mod_broken_grad, only: secret_grad_t, grad_compute
+  use mod_real_index_grad, only: grad_type
+  use mod_broken_tbp, only: secret_broken_tbp_t
   use dup_poly_mod, only: primary_poly_t
   implicit none
 contains
@@ -126,14 +176,19 @@ contains
     real(8), intent(in) :: rho(nel)
     real(8), intent(out) :: p(nel)
     type(secret_cell_t) :: c
-    type(secret_grad_t) :: g
+    type(grad_type) :: g
+    type(secret_broken_tbp_t) :: bt
     type(primary_poly_t) :: poly
-    integer :: i, tmp(4)
+    integer :: i
     c%ncells = nel + secret_lic_ok
-    g%n = nel
     poly%nv = 4
     call check_flags(1, .true., .false., i)
-    call grad_compute(tmp, 4)
+    call g%init(nel, 3)
+    call g%zero()
+    call g%free()
+    call bt%init(nel, 3)
+    call bt%zero()
+    call bt%free()
     do i = 1, nel
       p(i) = rho(i) * 2.0d0
     end do
@@ -159,13 +214,15 @@ def main() -> int:
 
         (src_dir / "mod_legacy_logical.f90").write_text(MOD_LEGACY_LOGICAL, encoding="utf-8")
         (src_dir / "license_guard.F90").write_text(LICENSE_GUARD, encoding="utf-8")
-        (src_dir / "mod_broken_grad.f90").write_text(MOD_BROKEN_GRAD, encoding="utf-8")
+        (src_dir / "mod_real_index_grad.f90").write_text(MOD_REAL_INDEX_GRAD, encoding="utf-8")
+        (src_dir / "mod_broken_tbp.f90").write_text(MOD_BROKEN_TBP, encoding="utf-8")
         (src_dir / "mod_dup_a.f90").write_text(MOD_DUP_A, encoding="utf-8")
         (src_dir / "mod_dup_b.f90").write_text(MOD_DUP_B, encoding="utf-8")
         (src_dir / "downstream_user.f90").write_text(DOWNSTREAM_USER, encoding="utf-8")
 
         orig_logical = (src_dir / "mod_legacy_logical.f90").read_text(encoding="utf-8")
         orig_license = (src_dir / "license_guard.F90").read_text(encoding="utf-8")
+        orig_grad = (src_dir / "mod_real_index_grad.f90").read_text(encoding="utf-8")
 
         ext_cmd = [
             sys.executable,
@@ -199,6 +256,10 @@ def main() -> int:
             (src_dir / "license_guard.F90").read_text(encoding="utf-8") == orig_license,
             "license_guard.F90 left untouched on disk",
         )
+        assert_true(
+            (src_dir / "mod_real_index_grad.f90").read_text(encoding="utf-8") == orig_grad,
+            "mod_real_index_grad.f90 left untouched on disk",
+        )
 
         # Verify duplicate module warning with --exclude hint
         assert_true(
@@ -206,10 +267,11 @@ def main() -> int:
             "duplicate module warning includes --exclude guidance",
         )
 
-        # Verify real local error printed for mod_broken_grad.f90 (not redacted <ID>)
+        # Verify real local error printed for mod_broken_tbp.f90 (not redacted <ID>)
         assert_true(
-            "FAILED mod_broken_grad.f90: L20: Must have INTEGER type, but is REAL(4)" in p_ext.stderr,
-            "local stderr shows real line number and Flang error for failed unit",
+            "FAILED mod_broken_tbp.f90: L18: No explicit type declared for 'unknown_secret_var'"
+            in p_ext.stderr,
+            "local stderr shows real line number and symbol name for failed unit",
         )
 
         manifest = json.loads((ext_dir / "project.fua.json").read_text(encoding="utf-8"))
@@ -227,25 +289,31 @@ def main() -> int:
             "license_guard.F90 recovered via ignore_cpp_error + ignore_short_date_and_time",
         )
         assert_true(
-            by_rel["mod_broken_grad.f90"]["status"] == "failed",
-            "mod_broken_grad.f90 recorded as failed",
+            by_rel["mod_real_index_grad.f90"]["status"] == "ok"
+            and "real_to_int" in by_rel["mod_real_index_grad.f90"]["compat_fixups"],
+            "mod_real_index_grad.f90 recovered via real_to_int lenient retry",
         )
-        err_log = Path(by_rel["mod_broken_grad.f90"]["log_path"])
         assert_true(
-            err_log.is_file() and "bad_real_idx" in err_log.read_text(encoding="utf-8"),
+            by_rel["mod_broken_tbp.f90"]["status"] == "failed",
+            "mod_broken_tbp.f90 recorded as failed",
+        )
+        err_log = Path(by_rel["mod_broken_tbp.f90"]["log_path"])
+        assert_true(
+            err_log.is_file() and "unknown_secret_var" in err_log.read_text(encoding="utf-8"),
             "per-unit raw Flang stderr log saved under extract/logs/",
         )
         assert_true(
-            all("bad_real_idx" not in s for s in by_rel["mod_broken_grad.f90"]["sanitized_errors"]),
+            all("unknown_secret_var" not in s for s in by_rel["mod_broken_tbp.f90"]["sanitized_errors"]),
             "sanitized_errors in manifest contains no raw identifiers",
         )
         assert_true(
             by_rel["downstream_user.f90"]["status"] == "ok",
-            "downstream_user.f90 succeeded using spec-preserving fallback stub + primary duplicate module",
+            "downstream_user.f90 succeeded calling %init/%zero/%free on both lenient-recovered and TBP-stubbed types",
         )
         assert_true(
-            manifest["stats"]["succeeded"] == 5 and manifest["stats"]["failed"] == 1
-            and manifest["stats"]["lenient_fixed"] == 2,
+            manifest["stats"]["succeeded"] == 6
+            and manifest["stats"]["failed"] == 1
+            and manifest["stats"]["lenient_fixed"] == 3,
             f"manifest stats match expected counts (got {manifest['stats']})",
         )
 
@@ -273,12 +341,13 @@ def main() -> int:
         for forbidden in (
             "ResilienceSecretProj",
             "secret_cell_t",
-            "secret_grad_t",
+            "secret_broken_tbp_t",
             "VENDOR_SECRET_KEY",
-            "bad_real_idx",
-            "mod_broken_grad",
+            "unknown_secret_var",
+            "mod_broken_tbp",
             "primary_poly_t",
             "secondary_poly_t",
+            "initializegrad_type",
         ):
             assert_true(forbidden not in bundle, f"zero-leak bundle check: '{forbidden}' absent")
 

@@ -22,6 +22,7 @@ from dep_graph import (
 )
 from stub_generator import (
     GeneratedStub,
+    extract_module_interface_stub,
     extract_module_spec_stub,
     generate_missing_include_stubs,
     generate_module_stub,
@@ -120,6 +121,13 @@ RE_CPP_HASH_ERROR = re.compile(r"^(.+?):(\d+):\d+:\s*error:\s*#\s*error\b", re.M
 RE_DATE_AND_TIME_ERR = re.compile(
     r"^(.+?):(\d+):\d+:\s*error:\s*VALUES= argument to DATE_AND_TIME must have at least 8 elements",
     re.MULTILINE,
+)
+RE_REAL_TO_INT_ERR = re.compile(
+    r"^(.+?):(\d+):(\d+):\s*error:\s*Must have INTEGER type, but is REAL\(\d+\)\s*$"
+)
+RE_DEFINABLE_INT_SPEC = re.compile(
+    r"\b(?:stat|iostat|size|exitstat|cmdstat|newunit|number|nextrec|count|count_rate|count_max)\s*=$",
+    re.IGNORECASE,
 )
 RE_CMP_OP = re.compile(r"(==|/=|\.(?:eq|ne)\.)", re.IGNORECASE)
 RE_CALL_DATE_AND_TIME = re.compile(r"\bcall\s+date_and_time\s*\(", re.IGNORECASE)
@@ -242,6 +250,35 @@ def _matches_target_file(err_path: str, target_source: Path | None) -> bool:
         return Path(ep).name == target_source.name
 
 
+def _extract_real_to_int_spans(
+    stderr: str, target_source: Path | None
+) -> dict[int, list[tuple[int, str]]]:
+    """Parse Flang 3-line diagnostics for `Must have INTEGER type, but is REAL(...)`
+    into {1_based_line: [(1_based_col, underlined_expr_text), ...]}."""
+    hits: dict[int, list[tuple[int, str]]] = {}
+    err_lines = stderr.splitlines()
+    i = 0
+    while i < len(err_lines):
+        m = RE_REAL_TO_INT_ERR.match(err_lines[i])
+        if m and _matches_target_file(m.group(1), target_source):
+            ln = int(m.group(2))
+            col = int(m.group(3))
+            expr_text = ""
+            if i + 2 < len(err_lines) and "^" in err_lines[i + 2]:
+                snippet = err_lines[i + 1]
+                carets = err_lines[i + 2]
+                c_start = carets.find("^")
+                c_end = carets.rfind("^") + 1
+                if 0 <= c_start < c_end <= len(snippet):
+                    expr_text = snippet[c_start:c_end]
+            if expr_text.strip():
+                hits.setdefault(ln, []).append((col, expr_text))
+            i += 3
+            continue
+        i += 1
+    return hits
+
+
 def apply_lenient_flang_fixups(
     lines: list[str], stderr: str, target_source: Path | None = None
 ) -> tuple[list[str], list[str]]:
@@ -250,6 +287,7 @@ def apply_lenient_flang_fixups(
       - LOGICAL ==/.eq. -> .eqv. and /=/.ne. -> .neqv. (Intel/legacy extension)
       - #error directives triggered by unset vendor/platform preprocessor macros
       - CALL DATE_AND_TIME(VALUES=...) with static array size < 8 (legacy vendor laxness)
+      - Implicit REAL->INTEGER conversions (`Must have INTEGER type, but is REAL(...)`) -> `int(...)`
     """
     applied: list[str] = []
     out = list(lines)
@@ -306,6 +344,29 @@ def apply_lenient_flang_fixups(
         if 0 <= idx < len(out) and _skip_date_and_time_at_line(out, idx):
             if "ignore_short_date_and_time" not in applied:
                 applied.append("ignore_short_date_and_time")
+
+    # 4. Wrap implicit REAL->INTEGER expressions (subscripts/allocate bounds) in `int(...)`
+    real_int_hits = _extract_real_to_int_spans(stderr, target_source)
+    for ln, spans in real_int_hits.items():
+        idx = ln - 1
+        if not (0 <= idx < len(out)):
+            continue
+        last_start = len(out[idx]) + 1
+        for col, expr_text in sorted(set(spans), key=lambda t: t[0], reverse=True):
+            col0 = col - 1
+            end0 = col0 + len(expr_text)
+            if col0 < 0 or end0 > len(out[idx]) or end0 > last_start:
+                continue
+            if out[idx][col0:end0] != expr_text:
+                continue
+            if "&" in expr_text or expr_text.count("(") != expr_text.count(")"):
+                continue
+            if RE_DEFINABLE_INT_SPEC.search(out[idx][:col0].rstrip()):
+                continue
+            out[idx] = out[idx][:col0] + f"int({expr_text})" + out[idx][end0:]
+            last_start = col0
+            if "real_to_int" not in applied:
+                applied.append("real_to_int")
 
     return out, applied
 
@@ -594,14 +655,16 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
         if not ok and args.stub_on_failure and unit.defines and unit.rel_path not in secondary_dup_rels:
             # Synthesize fallback stub .mod for failed modules so dependents still compile.
-            # Strategy 1: Keep real specification part (derived types, parameters, vars) before CONTAINS.
-            # Strategy 2: Synthesize typed stub from downstream USE imports + parsed `type ::` names.
+            # Strategy 1: Keep full spec (including derived types WITH type-bound procedures and
+            #             generic interfaces) + body-stripped CONTAINS module procedure stubs.
+            # Strategy 2: Keep spec part without type-bound procedures + `external ::` decls.
+            # Strategy 3: Synthesize typed stub from downstream USE imports + parsed `type ::` names.
             for mod in unit.defines:
                 fb_ok = False
-                spec_src = extract_module_spec_stub(mod, unit.path)
-                if spec_src:
-                    spec_path = stub_dir / f"fallback_spec_{mod}{unit.path.suffix}"
-                    spec_path.write_text(spec_src, encoding="utf-8")
+                iface_src = extract_module_interface_stub(mod, unit.path)
+                if iface_src:
+                    iface_path = stub_dir / f"fallback_iface_{mod}{unit.path.suffix}"
+                    iface_path.write_text(iface_src, encoding="utf-8")
                     fb_ok, _ = run_flang_hlfir(
                         flang_bin,
                         intrinsic_dir,
@@ -609,11 +672,28 @@ def cmd_scan(args: argparse.Namespace) -> int:
                         include_dirs,
                         args.define,
                         args.flang_flag,
-                        spec_path,
-                        stub_dir / f"fallback_spec_{mod}.stub.hlfir",
+                        iface_path,
+                        stub_dir / f"fallback_iface_{mod}.stub.hlfir",
                         preprocessed=unit.preprocessed,
                         orig_source_dir=unit.path.parent,
                     )
+                if not fb_ok:
+                    spec_src = extract_module_spec_stub(mod, unit.path)
+                    if spec_src:
+                        spec_path = stub_dir / f"fallback_spec_{mod}{unit.path.suffix}"
+                        spec_path.write_text(spec_src, encoding="utf-8")
+                        fb_ok, _ = run_flang_hlfir(
+                            flang_bin,
+                            intrinsic_dir,
+                            mod_dir,
+                            include_dirs,
+                            args.define,
+                            args.flang_flag,
+                            spec_path,
+                            stub_dir / f"fallback_spec_{mod}.stub.hlfir",
+                            preprocessed=unit.preprocessed,
+                            orig_source_dir=unit.path.parent,
+                        )
                 if not fb_ok:
                     fb_stub = generate_module_stub(
                         mod, set(), unit_infos, stub_dir, failed_source=unit.path
@@ -822,7 +902,7 @@ def main() -> int:
     p_scan.add_argument("--keep-included", action="store_true",
                         help="Do not skip Fortran files that are INCLUDEd by another unit")
     p_scan.add_argument("--lenient-retry", action="store_true", default=True,
-                        help="Retry failed files with surgical legacy Fortran fixups (LOGICAL ==/.eqv., #error, short DATE_AND_TIME) on temp copies (default on)")
+                        help="Retry failed files with surgical legacy Fortran fixups (LOGICAL ==/.eqv., #error, short DATE_AND_TIME, implicit REAL->INT) on temp copies (default on)")
     p_scan.add_argument("--strict-flang", dest="lenient_retry", action="store_false",
                         help="Disable lenient legacy compatibility retry")
     p_scan.add_argument("--redact-stderr", action="store_true",

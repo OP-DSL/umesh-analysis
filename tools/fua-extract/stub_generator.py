@@ -164,12 +164,286 @@ RE_END_INTERFACE = re.compile(r"^\s*end\s*interface\b", re.IGNORECASE)
 RE_CONTAINS = re.compile(r"^\s*contains\s*(?:!.*)?$", re.IGNORECASE)
 RE_END_MODULE = re.compile(r"^\s*end\s*module\b", re.IGNORECASE)
 RE_END_PROC = re.compile(r"^\s*end\s*(?:subroutine|function)\b", re.IGNORECASE)
+RE_BARE_END = re.compile(r"^\s*end\s*(?:!.*)?$", re.IGNORECASE)
 RE_PROC_DEF = re.compile(
     r"^\s*(?:(?:pure|impure|elemental|recursive|module)\s+)*"
-    r"(?P<ret>(?:integer|real|double\s+precision|logical|complex|type\s*\([^)]*\))(?:\s*\([^)]*\))?)?"
+    r"(?P<ret>(?:integer|real|double\s+precision|logical|complex|character|type\s*\([^)]*\)|class\s*\([^)]*\))(?:\s*\([^)]*\)|\s*\*\s*(?:\d+|\([^)]*\)))?)?"
     r"\s*(?P<kind>subroutine|function)\s+(?P<name>[A-Za-z_]\w*)\b",
     re.IGNORECASE,
 )
+RE_SCALAR_EXTERNAL_RET = re.compile(
+    r"^(?:integer|real|double\s+precision|logical|complex|type\s*\([^)]*\))(?:\s*\([^)]*\))?$",
+    re.IGNORECASE,
+)
+RE_CPP_IF = re.compile(r"^\s*#\s*if(?:def|ndef)?\b", re.IGNORECASE)
+RE_CPP_ELSE = re.compile(r"^\s*#\s*(?:else|elif)\b", re.IGNORECASE)
+RE_CPP_ENDIF = re.compile(r"^\s*#\s*endif\b", re.IGNORECASE)
+RE_CPP_ERROR = re.compile(r"^\s*#\s*error\b", re.IGNORECASE)
+
+RE_SPEC_TYPE_DECL = re.compile(
+    r"^\s*(?:"
+    r"(?:integer|real|double\s*precision|double\s*complex|complex|logical|character|byte)\s*(?:\(|::|,|\*|[A-Za-z_])"
+    r"|(?:type|class)\s*\("
+    r"|procedure\s*(?:\(|::|,)"
+    r")",
+    re.IGNORECASE,
+)
+RE_SPEC_ATTR_DECL = re.compile(
+    r"^\s*(?:use|import|implicit|allocatable|asynchronous|bind|codimension|common|contiguous|"
+    r"data|dimension|equivalence|external|intent|intrinsic|namelist|optional|parameter|"
+    r"pointer|private|protected|public|save|sequence|target|value|volatile)\b",
+    re.IGNORECASE,
+)
+RE_SIMPLE_ASSIGN = re.compile(
+    r"^\s*[A-Za-z_]\w*\s*(?:\([^)]*\)\s*)?(?:=>|=(?!=))", re.IGNORECASE
+)
+
+
+def _strip_fortran_comment_inline(line: str) -> str:
+    in_s = False
+    in_d = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == "!" and not in_s and not in_d:
+            return line[:idx]
+    return line
+
+
+def _group_logical_statements(raw_lines: list[str]) -> list[tuple[str, str, list[str]]]:
+    """Group free-form Fortran lines into (kind, joined_code, orig_lines) records."""
+    records: list[tuple[str, str, list[str]]] = []
+    buf_code = ""
+    buf_raw: list[str] = []
+
+    def flush() -> None:
+        nonlocal buf_code, buf_raw
+        if buf_raw:
+            records.append(("stmt", buf_code.strip(), buf_raw))
+            buf_code = ""
+            buf_raw = []
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not buf_raw and stripped.startswith("#"):
+            records.append(("cpp", stripped, [line]))
+            continue
+        code = _strip_fortran_comment_inline(line).rstrip()
+        if not code.strip():
+            if buf_raw:
+                buf_raw.append(line)
+            else:
+                records.append(("comment", "", [line]))
+            continue
+        if buf_raw:
+            cont = code.lstrip()
+            if cont.startswith("&"):
+                cont = cont[1:]
+            buf_code += " " + cont
+            buf_raw.append(line)
+        else:
+            buf_code = code
+            buf_raw = [line]
+        if buf_code.rstrip().endswith("&"):
+            buf_code = buf_code.rstrip()[:-1]
+        else:
+            flush()
+    flush()
+    return records
+
+
+def _is_fortran_spec_stmt(stmt_text: str) -> bool:
+    """Return True if `stmt_text` is a Fortran specification/declaration statement."""
+    if RE_SPEC_TYPE_DECL.match(stmt_text):
+        return True
+    if RE_SPEC_ATTR_DECL.match(stmt_text):
+        # Reject executable assignments to variables named `value`, `target`, `data`, etc.
+        if "::" not in stmt_text and RE_SIMPLE_ASSIGN.match(stmt_text):
+            return False
+        return True
+    return False
+
+
+def extract_module_interface_stub(mod_name: str, source_path: Path) -> str | None:
+    """Extract a failed module's full specification part (including derived types WITH
+    type-bound procedures and generic interfaces) PLUS body-stripped CONTAINS module
+    procedures (keeping only signatures and dummy-argument/specification declarations).
+
+    This lets downstream files compile calls such as `call grad%init(...)` or
+    `call grad%free()` cleanly even when the module failed inside a procedure body.
+    """
+    try:
+        raw_lines = source_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    low = mod_name.lower()
+    mod_start_re = re.compile(rf"^\s*module\s+{re.escape(low)}\b", re.IGNORECASE)
+    records = _group_logical_statements(raw_lines)
+
+    in_mod = False
+    in_contains = False
+    in_type = False
+    interface_depth = 0
+    out_lines: list[str] = []
+
+    # State while inside module-level CONTAINS
+    proc_depth = 0
+    cur_proc_kind = ""
+    cur_proc_name = ""
+    in_body = False
+    proc_type_depth = 0
+    proc_iface_depth = 0
+    cpp_stack: list[bool] = []
+
+    for kind, stmt_text, orig_lines in records:
+        if not in_mod:
+            if kind == "stmt" and mod_start_re.match(stmt_text):
+                in_mod = True
+                out_lines.extend(orig_lines)
+            continue
+
+        if not in_contains:
+            if kind == "cpp":
+                if RE_CPP_ERROR.match(stmt_text):
+                    out_lines.append(f"! [fua-extract fallback] ignored: {stmt_text}")
+                else:
+                    out_lines.extend(orig_lines)
+                continue
+            if kind == "comment":
+                out_lines.extend(orig_lines)
+                continue
+            if interface_depth == 0 and not in_type and RE_END_MODULE.match(stmt_text):
+                break
+            if RE_INTERFACE_START.match(stmt_text):
+                interface_depth += 1
+                out_lines.extend(orig_lines)
+                continue
+            if interface_depth > 0:
+                if RE_END_INTERFACE.match(stmt_text):
+                    interface_depth -= 1
+                out_lines.extend(orig_lines)
+                continue
+            if not in_type and not RE_TYPE_VAR_DECL.match(stmt_text) and RE_TYPE_DEF.match(stmt_text):
+                in_type = True
+                out_lines.extend(orig_lines)
+                continue
+            if in_type:
+                if RE_END_TYPE.match(stmt_text):
+                    in_type = False
+                # Preserve derived type fields AND type-bound procedure bindings verbatim!
+                out_lines.extend(orig_lines)
+                continue
+            if RE_CONTAINS.match(stmt_text):
+                in_contains = True
+                out_lines.extend(orig_lines)
+                continue
+            out_lines.extend(orig_lines)
+            continue
+
+        # Inside module-level CONTAINS: keep only procedure signatures + specification parts.
+        if proc_depth == 0:
+            if kind == "cpp":
+                if RE_CPP_ERROR.match(stmt_text):
+                    out_lines.append(f"! [fua-extract fallback] ignored: {stmt_text}")
+                else:
+                    out_lines.extend(orig_lines)
+                continue
+            if kind == "comment":
+                continue
+            if RE_END_MODULE.match(stmt_text):
+                break
+            m = RE_PROC_DEF.match(stmt_text)
+            if m:
+                proc_depth = 1
+                cur_proc_kind = m.group("kind").lower()
+                cur_proc_name = m.group("name")
+                in_body = False
+                proc_type_depth = 0
+                proc_iface_depth = 0
+                cpp_stack = []
+                out_lines.extend(orig_lines)
+            continue
+
+        # Inside a module procedure (proc_depth >= 1)
+        if kind == "cpp":
+            if RE_CPP_ERROR.match(stmt_text):
+                continue
+            if RE_CPP_IF.match(stmt_text):
+                emit = proc_depth == 1 and not in_body
+                cpp_stack.append(emit)
+                if emit:
+                    out_lines.extend(orig_lines)
+            elif RE_CPP_ELSE.match(stmt_text):
+                if cpp_stack and cpp_stack[-1]:
+                    out_lines.extend(orig_lines)
+                    if proc_depth == 1:
+                        in_body = False
+            elif RE_CPP_ENDIF.match(stmt_text):
+                was_emitted = cpp_stack.pop() if cpp_stack else False
+                if was_emitted:
+                    out_lines.extend(orig_lines)
+            elif proc_depth == 1 and not in_body:
+                out_lines.extend(orig_lines)
+            continue
+
+        if kind == "comment":
+            continue
+
+        if RE_INTERFACE_START.match(stmt_text):
+            proc_iface_depth += 1
+            if proc_depth == 1 and not in_body:
+                out_lines.extend(orig_lines)
+            continue
+        if proc_iface_depth > 0:
+            if RE_END_INTERFACE.match(stmt_text):
+                proc_iface_depth -= 1
+            if proc_depth == 1 and not in_body:
+                out_lines.extend(orig_lines)
+            continue
+
+        if not RE_TYPE_VAR_DECL.match(stmt_text) and RE_TYPE_DEF.match(stmt_text):
+            proc_type_depth += 1
+            if proc_depth == 1 and not in_body:
+                out_lines.extend(orig_lines)
+            continue
+        if proc_type_depth > 0:
+            if RE_END_TYPE.match(stmt_text):
+                proc_type_depth -= 1
+            if proc_depth == 1 and not in_body:
+                out_lines.extend(orig_lines)
+            continue
+
+        if RE_END_PROC.match(stmt_text) or RE_BARE_END.match(stmt_text):
+            proc_depth -= 1
+            if proc_depth == 0:
+                while cpp_stack:
+                    if cpp_stack.pop():
+                        out_lines.append("#endif")
+                out_lines.append(f"  end {cur_proc_kind} {cur_proc_name}")
+            continue
+
+        if RE_PROC_DEF.match(stmt_text):
+            proc_depth += 1
+            in_body = True
+            continue
+
+        if proc_depth == 1 and not in_body:
+            if RE_CONTAINS.match(stmt_text):
+                in_body = True
+            elif _is_fortran_spec_stmt(stmt_text):
+                out_lines.extend(orig_lines)
+            else:
+                in_body = True
+
+    if not in_mod or not out_lines:
+        return None
+    if proc_depth > 0:
+        out_lines.append(f"  end {cur_proc_kind} {cur_proc_name}")
+    out_lines.append(f"end module {mod_name}")
+    return "\n".join(out_lines) + "\n"
 
 
 def extract_module_spec_stub(mod_name: str, source_path: Path) -> str | None:
@@ -266,7 +540,12 @@ def extract_module_spec_stub(mod_name: str, source_path: Path) -> str | None:
             m = RE_PROC_DEF.match(line)
             if m:
                 if proc_depth == 0 and not in_proc_contains:
-                    ret = (m.group("ret") or "").strip() if m.group("kind").lower() == "function" else ""
+                    raw_ret = (m.group("ret") or "").strip()
+                    ret = (
+                        raw_ret
+                        if (m.group("kind").lower() == "function" and RE_SCALAR_EXTERNAL_RET.match(raw_ret))
+                        else ""
+                    )
                     contained_procs.append((m.group("name"), ret))
                 proc_depth += 1
 

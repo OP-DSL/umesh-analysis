@@ -109,13 +109,13 @@ apptainer exec --cleanenv --containall \
 | Fixed-form Fortran 77 (`.f`, `.F`) | `--include-fixed` |
 | Extra Flang frontend flags (e.g. default real-8) | `--flang-flag -fdefault-real-8` |
 | Keep textual `.hlfir` instead of compact `.mlirbc` | `--no-bytecode` |
-| Disable automatic legacy fixups (`LOGICAL ==`, `#error`, short `DATE_AND_TIME`) | `--strict-flang` |
+| Disable automatic legacy fixups (`LOGICAL ==`, `#error`, short `DATE_AND_TIME`, implicit `REAL`→`INT`) | `--strict-flang` |
 | Print `<ID>`-redacted Flang errors on terminal instead of local symbols | `--redact-stderr` |
 
 > **Local Extraction Diagnostics & Legacy Resilience:**
 > - Failed units print real Flang line numbers and symbol/type names locally and write full compiler stderr to `/work/out/extract/logs/<unit>.err.log` (strictly local; `report/redacted_diagnostics/` remains zero-leak audited).
-> - `--lenient-retry` (enabled by default) automatically retries legacy `LOGICAL ==/.eq.` / `/=/.ne.`, unset `#error` directives, and short `DATE_AND_TIME(VALUES=...)` calls on temporary copies under `/work/out/extract/compat_src/` without modifying `/work/src`.
-> - If a module still fails in a procedure body, `fua-extract` synthesizes a specification-preserving fallback `.mod` stub (retaining custom derived `TYPE`s and module variables) so downstream units keep compiling.
+> - `--lenient-retry` (enabled by default) automatically retries legacy `LOGICAL ==/.eq.` / `/=/.ne.`, unset `#error` directives, short `DATE_AND_TIME(VALUES=...)` calls, and implicit `REAL`→`INTEGER` conversions (`int(...)`) on temporary copies under `/work/out/extract/compat_src/` without modifying `/work/src`.
+> - If a module still fails in a procedure body, `fua-extract` synthesizes an interface-preserving fallback `.mod` stub (retaining custom derived `TYPE`s, type-bound procedures such as `grad%init`/`grad%free`, generic interfaces, and body-stripped procedure signatures) so downstream units keep compiling.
 > - If `warning: duplicate module definitions detected` appears, pass `--exclude <inactive_file.f90>` so the intended module provider is used.
 
 Example with preprocessor flags and excludes (T-Flows style):
