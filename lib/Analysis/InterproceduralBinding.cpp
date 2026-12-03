@@ -166,7 +166,8 @@ resolveActualArrayBinding(mlir::Value actual, const FunctionInventory &callerInv
 }
 
 WholeProgramAnalysisResult
-runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints) {
+runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints,
+                            bool strictConsoleIO) {
   WholeProgramAnalysisResult res;
   res.storage = runStorageIdentityAnalysis(wp);
   res.calleeSummaries = runCalleeSummaryAnalysis(wp, hints);
@@ -335,6 +336,8 @@ runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints) {
       opts.varKeyRemap = ctx.storageKeyRemap;
       opts.varNameRemap = ctx.storageNameRemap;
       opts.scalarBindings = ctx.scalarBindings;
+      opts.globalIntConstants = &wp.globalIntConstants;
+      opts.strictConsoleIO = strictConsoleIO;
       opts.calleeLookup = [&](llvm::StringRef callee) {
         return res.calleeSummaries.lookup(callee);
       };

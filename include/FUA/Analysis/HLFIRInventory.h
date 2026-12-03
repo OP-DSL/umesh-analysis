@@ -79,7 +79,7 @@ struct CallSiteInfo {
   std::string calleeSymbol; // empty if indirect proc-pointer call
   bool isIndirect = false;
   bool isRuntimeCall = false;
-  std::string runtimeCategory; // "alloc", "dealloc", "move_alloc", "io", "mpi", ""
+  std::string runtimeCategory; // "alloc", "dealloc", "move_alloc", "io", "console_io", "mpi", "stop", ""
   std::vector<mlir::Value> operands;
   std::string sourceLoc;
 };
@@ -116,6 +116,13 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp);
 
 // Helper: classify Fortran runtime calls (_FortranA*, MPI_*, etc.)
 std::string classifyRuntimeCallee(llvm::StringRef callee);
+
+// Context-aware runtime call classification that distinguishes console/internal
+// write/print ("console_io") from external file/input I/O ("io") by inspecting
+// Flang _FortranAio* unit operands and SSA I/O cookies.
+std::string classifyRuntimeCall(
+    mlir::Operation *callOp, llvm::StringRef callee,
+    const std::unordered_map<std::string, int64_t> *globalIntConstants = nullptr);
 
 // Helper: try evaluating an SSA integer value as a compile-time constant.
 std::optional<int64_t> tryEvalConstInt(mlir::Value v, int depth = 0);

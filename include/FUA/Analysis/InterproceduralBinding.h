@@ -40,7 +40,8 @@ struct WholeProgramAnalysisResult {
 // Run StorageIdentity + CalleeSummary + Context-Sensitive Top-Down Binding +
 // LoopAccessAnalysis across the entire WholeProgram.
 WholeProgramAnalysisResult
-runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints);
+runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints,
+                            bool strictConsoleIO = false);
 
 } // namespace fua
 

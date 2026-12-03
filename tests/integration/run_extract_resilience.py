@@ -171,6 +171,12 @@ module mod_downstream_user
   use dup_poly_mod, only: primary_poly_t
   implicit none
 contains
+  subroutine console_warn_helper(idx, val)
+    integer, intent(in) :: idx
+    real(8), intent(in) :: val
+    write(*, '(A,I6,F10.3)') 'warn cell=', idx, val
+  end subroutine console_warn_helper
+
   subroutine run_mesh_step(nel, rho, p)
     integer, intent(in) :: nel
     real(8), intent(in) :: rho(nel)
@@ -179,6 +185,7 @@ contains
     type(grad_type) :: g
     type(secret_broken_tbp_t) :: bt
     type(primary_poly_t) :: poly
+    character(len=32) :: msg
     integer :: i
     c%ncells = nel + secret_lic_ok
     poly%nv = 4
@@ -190,9 +197,25 @@ contains
     call bt%zero()
     call bt%free()
     do i = 1, nel
+      if (rho(i) < 0.0d0) then
+        write(msg, '(I6)') i
+        print *, 'negative rho at ', trim(msg)
+        call console_warn_helper(i, rho(i))
+      end if
       p(i) = rho(i) * 2.0d0
     end do
   end subroutine run_mesh_step
+
+  subroutine run_file_io_step(nel, iunit, rho, p)
+    integer, intent(in) :: nel, iunit
+    real(8), intent(in) :: rho(nel)
+    real(8), intent(out) :: p(nel)
+    integer :: i
+    do i = 1, nel
+      write(iunit, *) i, rho(i)
+      p(i) = rho(i) * 2.0d0
+    end do
+  end subroutine run_file_io_step
 end module mod_downstream_user
 """
 
@@ -326,6 +349,7 @@ def main() -> int:
             str(rep_dir),
             "--emit-reports",
             "--emit-op2map",
+            "--emit-umesh",
             "--emit-llm-diagnostics",
             "--verify-redaction",
         ]
@@ -333,6 +357,48 @@ def main() -> int:
         assert_true(
             p_ana.returncode == 0,
             f"fua-analyze --verify-redaction passed\nSTDOUT:\n{p_ana.stdout}\nSTDERR:\n{p_ana.stderr}",
+        )
+
+        cmap = json.loads((rep_dir / "codebase_map.json").read_text(encoding="utf-8"))
+        mesh_loops = [lp for lp in cmap["loops"] if "run_mesh_step" in lp["enclosing_func"].lower()]
+        file_loops = [lp for lp in cmap["loops"] if "run_file_io_step" in lp["enclosing_func"].lower()]
+        assert_true(
+            len(mesh_loops) == 1
+            and mesh_loops[0]["classification"] == "op2_conformant"
+            and any(iss["code"] == "W_CONSOLE_IO_IN_LOOP" for iss in mesh_loops[0]["issues"])
+            and not any(iss["code"] == "E_IO_IN_LOOP" for iss in mesh_loops[0]["issues"]),
+            "console print/write(*) + internal write + console helper keeps loop op2_conformant with W_CONSOLE_IO_IN_LOOP",
+        )
+        assert_true(
+            len(file_loops) == 1
+            and file_loops[0]["classification"] == "non_op2"
+            and any(iss["code"] == "E_IO_IN_LOOP" for iss in file_loops[0]["issues"]),
+            "external file write(iunit, *) still classified non_op2 with E_IO_IN_LOOP",
+        )
+
+        # Verify --strict-console-io demotes console print loop to non_op2 (E_IO_IN_LOOP)
+        strict_rep_dir = tmp / "report_strict"
+        p_strict = subprocess.run(
+            [
+                args.fua_analyze,
+                "--manifest",
+                str(ext_dir / "project.fua.json"),
+                "--out-dir",
+                str(strict_rep_dir),
+                "--emit-reports",
+                "--strict-console-io",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert_true(p_strict.returncode == 0, "fua-analyze --strict-console-io exited 0")
+        strict_cmap = json.loads((strict_rep_dir / "codebase_map.json").read_text(encoding="utf-8"))
+        strict_mesh = [lp for lp in strict_cmap["loops"] if "run_mesh_step" in lp["enclosing_func"].lower()]
+        assert_true(
+            len(strict_mesh) == 1
+            and strict_mesh[0]["classification"] == "non_op2"
+            and any(iss["code"] == "E_IO_IN_LOOP" for iss in strict_mesh[0]["issues"]),
+            "--strict-console-io demotes console print loop to non_op2 (E_IO_IN_LOOP)",
         )
 
         bundle = (rep_dir / "redacted_diagnostics" / "llm_diagnostics_bundle.md").read_text(

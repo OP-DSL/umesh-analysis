@@ -16,7 +16,8 @@ CalleeEffectHook CalleeSummaryTable::lookup(llvm::StringRef sym) const {
 }
 
 // Determine if an external callee belongs to a stubbed module (mpi/io/omp).
-static std::string checkStubCategory(llvm::StringRef calleeSym,
+static std::string checkStubCategory(mlir::Operation *callOp,
+                                     llvm::StringRef calleeSym,
                                      const WholeProgram &wp,
                                      const DomainHints &hints) {
   if (hints.isHaloRoutineHint(calleeSym))
@@ -33,7 +34,7 @@ static std::string checkStubCategory(llvm::StringRef calleeSym,
         return it->second;
     }
   }
-  return classifyRuntimeCallee(calleeSym);
+  return classifyRuntimeCall(callOp, calleeSym, &wp.globalIntConstants);
 }
 
 static mlir::op2map::AccessMode combineMode(mlir::op2map::AccessMode a,
@@ -217,9 +218,13 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
       hook.hasIndirectCall = true;
       continue;
     }
-    std::string rt = checkStubCategory(cs.calleeSymbol, wp, hints);
+    std::string rt = checkStubCategory(cs.callOp, cs.calleeSymbol, wp, hints);
     if (rt == "alloc" || rt == "dealloc" || rt == "move_alloc") {
       hook.hasAlloc = true;
+      continue;
+    }
+    if (rt == "console_io") {
+      hook.hasConsoleIO = true;
       continue;
     }
     if (rt == "io") {
@@ -235,6 +240,7 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
       const auto &sub = it->second;
       hook.hasAlloc = hook.hasAlloc || sub.hasAlloc;
       hook.hasIO = hook.hasIO || sub.hasIO;
+      hook.hasConsoleIO = hook.hasConsoleIO || sub.hasConsoleIO;
       hook.hasMPI = hook.hasMPI || sub.hasMPI;
       hook.hasIndirectCall = hook.hasIndirectCall || sub.hasIndirectCall;
       hook.hasGlobalWrite = hook.hasGlobalWrite || sub.hasGlobalWrite;

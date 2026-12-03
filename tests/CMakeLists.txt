@@ -80,6 +80,16 @@ if(FUA_FILECHECK_EXECUTABLE)
       --filecheck "${FUA_FILECHECK_EXECUTABLE}"
       --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/redaction_oop_dispatch.mlir"
   )
+
+  add_test(
+    NAME lit_console_vs_file_io
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_filecheck.py"
+      --tool "$<TARGET_FILE:fua-opt>"
+      --tool-arg=--fua-loop-analysis
+      --filecheck "${FUA_FILECHECK_EXECUTABLE}"
+      --input "${CMAKE_CURRENT_SOURCE_DIR}/lit/console_vs_file_io.mlir"
+  )
 endif()
 
 add_test(

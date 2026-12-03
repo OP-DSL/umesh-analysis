@@ -1500,12 +1500,28 @@ private:
         isKnownIgnorableRuntimeCall(callee))
       return;
 
-    std::string rtCat = classifyRuntimeCallee(callee);
+    std::string rtCat =
+        classifyRuntimeCall(callOp, callee, opts_.globalIntConstants);
     if (rtCat == "alloc" || rtCat == "dealloc" || rtCat == "move_alloc") {
       addIssueUnique(result_.issues,
                      {diag::E_DYNAMIC_ALLOC_IN_LOOP, DiagnosticSeverity::Error,
                       "Dynamic memory op '" + callee + "' inside loop",
                       "fir.call"});
+      return;
+    }
+    if (rtCat == "console_io") {
+      if (opts_.strictConsoleIO) {
+        addIssueUnique(result_.issues,
+                       {diag::E_IO_IN_LOOP, DiagnosticSeverity::Error,
+                        "Console I/O call '" + callee + "' inside loop",
+                        "fir.call"});
+      } else {
+        addIssueUnique(
+            result_.issues,
+            {diag::W_CONSOLE_IO_IN_LOOP, DiagnosticSeverity::Warning,
+             "Console write/print inside loop (supported in OP2 or easily disabled)",
+             "fir.call"});
+      }
       return;
     }
     if (rtCat == "io") {
@@ -1539,6 +1555,22 @@ private:
                           "Callee '" + demangleFlangSymbol(callee) +
                               "' performs I/O",
                           "fir.call"});
+        if (hook.hasConsoleIO) {
+          if (opts_.strictConsoleIO) {
+            addIssueUnique(result_.issues,
+                           {diag::E_IO_IN_LOOP, DiagnosticSeverity::Error,
+                            "Callee '" + demangleFlangSymbol(callee) +
+                                "' writes to console",
+                            "fir.call"});
+          } else {
+            addIssueUnique(
+                result_.issues,
+                {diag::W_CONSOLE_IO_IN_LOOP, DiagnosticSeverity::Warning,
+                 "Callee '" + demangleFlangSymbol(callee) +
+                     "' writes to console (supported in OP2 or easily disabled)",
+                 "fir.call"});
+          }
+        }
         if (hook.hasMPI)
           addIssueUnique(result_.issues,
                          {diag::E_MPI_IN_LOOP, DiagnosticSeverity::Error,
@@ -1824,14 +1856,26 @@ AnalyzedLoop analyzeCFGLoop(const CFGNaturalLoop &nl,
                           "Indirect procedure-pointer call in CFG loop",
                           "fir.call"});
         } else {
-          std::string rt =
-              classifyRuntimeCallee(call.getCalleeAttr().getRootReference());
+          std::string rt = classifyRuntimeCall(
+              &op, call.getCalleeAttr().getRootReference(),
+              opts.globalIntConstants);
           if (rt == "alloc" || rt == "dealloc" || rt == "move_alloc")
             addIssueUnique(loop.issues,
                            {diag::E_DYNAMIC_ALLOC_IN_LOOP,
                             DiagnosticSeverity::Error,
                             "Dynamic alloc in CFG loop", "fir.call"});
-          else if (rt == "io")
+          else if (rt == "console_io") {
+            if (opts.strictConsoleIO)
+              addIssueUnique(loop.issues,
+                             {diag::E_IO_IN_LOOP, DiagnosticSeverity::Error,
+                              "Console I/O call in CFG loop", "fir.call"});
+            else
+              addIssueUnique(
+                  loop.issues,
+                  {diag::W_CONSOLE_IO_IN_LOOP, DiagnosticSeverity::Warning,
+                   "Console write/print in CFG loop (supported in OP2 or easily disabled)",
+                   "fir.call"});
+          } else if (rt == "io")
             addIssueUnique(loop.issues,
                            {diag::E_IO_IN_LOOP, DiagnosticSeverity::Error,
                             "I/O call in CFG loop", "fir.call"});

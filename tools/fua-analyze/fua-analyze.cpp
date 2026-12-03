@@ -48,6 +48,10 @@ llvm::cl::opt<bool> relaxPermutationMaps(
     "relax-permutation-maps",
     llvm::cl::desc("Allow relaxing permutation double-indirections in UMesh raising"),
     llvm::cl::init(false));
+llvm::cl::opt<bool> strictConsoleIO(
+    "strict-console-io",
+    llvm::cl::desc("Treat console write/print statements in loops as hard E_IO_IN_LOOP errors instead of permissive W_CONSOLE_IO_IN_LOOP warnings"),
+    llvm::cl::init(false));
 llvm::cl::opt<bool> emitLLMDiagnostics(
     "emit-llm-diagnostics",
     llvm::cl::desc("Export zero-leak anonymized diagnostic bundle & reproducers"),
@@ -112,7 +116,7 @@ int main(int argc, char **argv) {
   }
 
   fua::WholeProgram &wp = *wpHolder;
-  auto wpRes = fua::runWholeProgramLoopAnalysis(wp, hints);
+  auto wpRes = fua::runWholeProgramLoopAnalysis(wp, hints, strictConsoleIO);
   fua::MeshModel model = fua::runMeshDiscovery(wp, wpRes, hints);
   fua::runOffLoopAudit(wp, wpRes, hints, model);
 

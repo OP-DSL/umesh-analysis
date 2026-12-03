@@ -150,7 +150,8 @@ const std::unordered_set<std::string> &getSyntaxAllowlist() {
       "e_argmin_argmax_reduction", "e_stencil_shifted_index",
       "e_non_affine_index", "e_inverted_arity_outer_loop",
       "e_dynamic_set_iteration", "e_dynamic_alloc_in_loop", "e_io_in_loop",
-      "e_mpi_in_loop", "e_early_exit_or_return", "e_unstructured_cfg_goto",
+      "w_console_io_in_loop", "e_mpi_in_loop", "e_early_exit_or_return",
+      "e_unstructured_cfg_goto",
       "e_indirect_proc_ptr_call", "e_recursion", "e_global_state_mutation",
       "e_underdefined_loop_bound", "e_underdefined_index_expr",
       "e_underdefined_base_array", "e_unresolved_callee",
@@ -371,6 +372,9 @@ exportRedactedDiagnosticBundle(const WholeProgram &wp,
 
   for (const auto &lp : model.loops) {
     for (const auto &iss : lp.issues) {
+      // Benign console-print warnings on OP2-conformant loops are not failure clusters.
+      if (iss.code == diag::W_CONSOLE_IO_IN_LOOP)
+        continue;
       std::string key = iss.code + "|" + iss.opKind + "|" + lp.loopKind;
       auto &c = clusters[key];
       if (c.count == 0) {

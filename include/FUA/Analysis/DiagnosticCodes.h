@@ -59,6 +59,7 @@ inline constexpr const char *E_DYNAMIC_SET_ITERATION =
 inline constexpr const char *E_DYNAMIC_ALLOC_IN_LOOP =
     "E_DYNAMIC_ALLOC_IN_LOOP";
 inline constexpr const char *E_IO_IN_LOOP = "E_IO_IN_LOOP";
+inline constexpr const char *W_CONSOLE_IO_IN_LOOP = "W_CONSOLE_IO_IN_LOOP";
 inline constexpr const char *E_MPI_IN_LOOP = "E_MPI_IN_LOOP";
 inline constexpr const char *E_EARLY_EXIT_OR_RETURN = "E_EARLY_EXIT_OR_RETURN";
 inline constexpr const char *E_UNSTRUCTURED_CFG_GOTO =

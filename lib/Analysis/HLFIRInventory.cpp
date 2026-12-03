@@ -230,6 +230,171 @@ std::string classifyRuntimeCallee(llvm::StringRef callee) {
   return "";
 }
 
+namespace {
+
+bool isConsoleUnitNumber(int64_t unit) {
+  // Fortran standard/Flang console output units:
+  //   6  = stdout (print *, write(*,*), write(6,*), iso_fortran_env::output_unit)
+  //   0  = stderr (write(0,*), iso_fortran_env::error_unit)
+  //  -1  = Flang runtime DefaultUnit
+  return unit == 6 || unit == 0 || unit == -1;
+}
+
+bool isConsoleUnitValue(
+    mlir::Value unitVal, mlir::Operation *contextOp,
+    const std::unordered_map<std::string, int64_t> *globalIntConstants,
+    int depth = 0) {
+  if (!unitVal || depth > 12)
+    return false;
+  if (auto c = tryEvalConstInt(unitVal))
+    return isConsoleUnitNumber(*c);
+
+  mlir::Operation *def = unitVal.getDefiningOp();
+  if (!def)
+    return false;
+  if (auto conv = llvm::dyn_cast<fir::ConvertOp>(def))
+    return isConsoleUnitValue(conv.getValue(), contextOp, globalIntConstants,
+                              depth + 1);
+  if (auto ext = llvm::dyn_cast<mlir::arith::ExtSIOp>(def))
+    return isConsoleUnitValue(ext.getIn(), contextOp, globalIntConstants,
+                              depth + 1);
+  if (auto trunc = llvm::dyn_cast<mlir::arith::TruncIOp>(def))
+    return isConsoleUnitValue(trunc.getIn(), contextOp, globalIntConstants,
+                              depth + 1);
+  if (auto ic = llvm::dyn_cast<mlir::arith::IndexCastOp>(def))
+    return isConsoleUnitValue(ic.getIn(), contextOp, globalIntConstants,
+                              depth + 1);
+  if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
+    return isConsoleUnitValue(nr.getVal(), contextOp, globalIntConstants,
+                              depth + 1);
+  if (auto ld = llvm::dyn_cast<fir::LoadOp>(def))
+    return isConsoleUnitValue(ld.getMemref(), contextOp, globalIntConstants,
+                              depth + 1);
+  if (auto dec = llvm::dyn_cast<hlfir::DeclareOp>(def)) {
+    std::string uq = dec.getUniqName().getValue().lower();
+    if (uq.find("iso_fortran_env") != std::string::npos &&
+        (uq.find("output_unit") != std::string::npos ||
+         uq.find("error_unit") != std::string::npos))
+      return true;
+    return isConsoleUnitValue(dec.getMemref(), contextOp, globalIntConstants,
+                              depth + 1);
+  }
+  if (auto addr = llvm::dyn_cast<fir::AddrOfOp>(def)) {
+    std::string sym = addr.getSymbol().getRootReference().str();
+    std::string low = llvm::StringRef(sym).lower();
+    if (low.find("iso_fortran_env") != std::string::npos &&
+        (low.find("output_unit") != std::string::npos ||
+         low.find("error_unit") != std::string::npos))
+      return true;
+    if (globalIntConstants) {
+      if (auto it = globalIntConstants->find(sym);
+          it != globalIntConstants->end())
+        return isConsoleUnitNumber(it->second);
+    }
+    if (contextOp) {
+      if (auto mod = contextOp->getParentOfType<mlir::ModuleOp>()) {
+        if (auto g = mod.lookupSymbol<fir::GlobalOp>(sym)) {
+          if (auto initAttr = g.getInitVal()) {
+            if (auto intAttr = llvm::dyn_cast<mlir::IntegerAttr>(*initAttr))
+              return isConsoleUnitNumber(intAttr.getInt());
+          }
+          if (!g.getRegion().empty()) {
+            for (mlir::Operation &gop : g.getRegion().front()) {
+              if (auto hv = llvm::dyn_cast<fir::HasValueOp>(&gop)) {
+                if (auto c = tryEvalConstInt(hv.getResval()))
+                  return isConsoleUnitNumber(*c);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+llvm::SmallVector<mlir::Value> getCallArgValues(mlir::Operation *callOp) {
+  llvm::SmallVector<mlir::Value> args;
+  if (!callOp)
+    return args;
+  if (auto fc = llvm::dyn_cast<fir::CallOp>(callOp)) {
+    for (mlir::Value a : fc.getArgs())
+      args.push_back(a);
+  } else if (auto mc = llvm::dyn_cast<mlir::func::CallOp>(callOp)) {
+    for (mlir::Value a : mc.getOperands())
+      args.push_back(a);
+  } else {
+    for (mlir::Value a : callOp->getOperands())
+      args.push_back(a);
+  }
+  return args;
+}
+
+std::string classifyFortranIoCall(
+    mlir::Operation *callOp, llvm::StringRef callee,
+    const std::unordered_map<std::string, int64_t> *globalIntConstants,
+    int depth = 0) {
+  if (!callOp || depth > 8)
+    return "io";
+  auto args = getCallArgValues(callOp);
+
+  // Internal formatted/list output (`write(str, ...)`) writes to an in-memory
+  // character buffer rather than an external file.
+  if (callee.starts_with("_FortranAioBeginInternal")) {
+    if (callee.contains("Output"))
+      return "console_io";
+    return "io";
+  }
+  if (callee == "_FortranAioBeginExternalListOutput") {
+    if (!args.empty() &&
+        isConsoleUnitValue(args[0], callOp, globalIntConstants))
+      return "console_io";
+    return "io";
+  }
+  if (callee == "_FortranAioBeginExternalFormattedOutput") {
+    if (args.size() >= 4 &&
+        isConsoleUnitValue(args[3], callOp, globalIntConstants))
+      return "console_io";
+    return "io";
+  }
+  if (callee == "_FortranAioBeginFlush" ||
+      callee.starts_with("_FortranAioCheckUnitNumberInRange")) {
+    if (!args.empty() &&
+        isConsoleUnitValue(args[0], callOp, globalIntConstants))
+      return "console_io";
+    return "io";
+  }
+  if (callee.starts_with("_FortranAioBegin"))
+    return "io";
+
+  // Follow-up data-transfer / handler / EndIoStatement calls take the I/O cookie
+  // returned by `_FortranAioBegin*` as operand 0.
+  if (!args.empty()) {
+    mlir::Value cookie = args[0];
+    while (auto conv = cookie.getDefiningOp<fir::ConvertOp>())
+      cookie = conv.getValue();
+    if (auto beginCall = cookie.getDefiningOp<fir::CallOp>()) {
+      if (auto sym = beginCall.getCalleeAttr())
+        return classifyFortranIoCall(beginCall, sym.getRootReference(),
+                                     globalIntConstants, depth + 1);
+    } else if (auto beginFCall = cookie.getDefiningOp<mlir::func::CallOp>()) {
+      return classifyFortranIoCall(beginFCall, beginFCall.getCallee(),
+                                   globalIntConstants, depth + 1);
+    }
+  }
+  return "io";
+}
+
+} // namespace
+
+std::string classifyRuntimeCall(
+    mlir::Operation *callOp, llvm::StringRef callee,
+    const std::unordered_map<std::string, int64_t> *globalIntConstants) {
+  if (callee.starts_with("_FortranAio") && callOp)
+    return classifyFortranIoCall(callOp, callee, globalIntConstants);
+  return classifyRuntimeCallee(callee);
+}
+
 std::optional<int64_t> tryEvalConstInt(mlir::Value v, int depth) {
   if (!v || depth > 16)
     return std::nullopt;
@@ -702,7 +867,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
       ci.sourceLoc = formatSourceLoc(op->getLoc());
       if (auto calleeAttr = call.getCalleeAttr()) {
         ci.calleeSymbol = calleeAttr.getRootReference().str();
-        ci.runtimeCategory = classifyRuntimeCallee(ci.calleeSymbol);
+        ci.runtimeCategory = classifyRuntimeCall(op, ci.calleeSymbol);
         ci.isRuntimeCall =
             ci.calleeSymbol.rfind("_Fortran", 0) == 0 || !ci.runtimeCategory.empty();
       } else {
@@ -715,7 +880,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
       CallSiteInfo ci;
       ci.callOp = op;
       ci.calleeSymbol = fcall.getCallee().str();
-      ci.runtimeCategory = classifyRuntimeCallee(ci.calleeSymbol);
+      ci.runtimeCategory = classifyRuntimeCall(op, ci.calleeSymbol);
       ci.isRuntimeCall =
           ci.calleeSymbol.rfind("_Fortran", 0) == 0 || !ci.runtimeCategory.empty();
       ci.sourceLoc = formatSourceLoc(op->getLoc());

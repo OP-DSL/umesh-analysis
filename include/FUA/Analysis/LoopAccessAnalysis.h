@@ -87,6 +87,7 @@ struct CalleeEffectHook {
   bool isPure = false;
   bool hasAlloc = false;
   bool hasIO = false;
+  bool hasConsoleIO = false;
   bool hasMPI = false;
   bool hasIndirectCall = false;
   bool hasEarlyReturn = false;
@@ -105,6 +106,8 @@ struct LoopAnalysisOptions {
   std::unordered_map<std::string, std::string> varKeyRemap;
   std::unordered_map<std::string, std::string> varNameRemap;
   std::unordered_map<std::string, ExprPtr> scalarBindings;
+  const std::unordered_map<std::string, int64_t> *globalIntConstants = nullptr;
+  bool strictConsoleIO = false;
   std::string callContext = "default";
 };
 
