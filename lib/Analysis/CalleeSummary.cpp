@@ -79,33 +79,41 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
   // Trace local scalar slots derived from a single scalar dummy arg
   // (e.g., `imat = MAX(mat, 0)` in eos_kn_getpressure before `eos_param(:, imat)`).
   std::unordered_map<const void *, int> localScalarToDummyArg;
-  std::function<int(mlir::Value, int)> traceValueToDummyScalar =
-      [&](mlir::Value val, int depth) -> int {
-    if (!val || depth > 12)
-      return -1;
-    if (auto it = localScalarToDummyArg.find(val.getAsOpaquePointer());
-        it != localScalarToDummyArg.end())
-      return it->second;
-    if (const auto *v = inv.lookupVar(val)) {
-      if (v->dummyArgIdx >= 0 && !v->typeInfo.isArray)
-        return v->dummyArgIdx;
-    }
-    mlir::Operation *def = val.getDefiningOp();
-    if (!def)
-      return -1;
-    if (auto conv = llvm::dyn_cast<fir::ConvertOp>(def))
-      return traceValueToDummyScalar(conv.getValue(), depth + 1);
-    if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
-      return traceValueToDummyScalar(nr.getVal(), depth + 1);
-    if (auto ld = llvm::dyn_cast<fir::LoadOp>(def))
-      return traceValueToDummyScalar(ld.getMemref(), depth + 1);
-    // Propagate through single-variable arithmetic/clamp ops (MAX, MIN, ABS, ADD, SUB)
-    for (mlir::Value opnd : def->getOperands()) {
-      int d = traceValueToDummyScalar(opnd, depth + 1);
-      if (d >= 0)
-        return d;
-    }
-    return -1;
+  auto traceValueToDummyScalar = [&](mlir::Value rootVal) -> int {
+    std::unordered_map<const void *, int> memo;
+    std::function<int(mlir::Value, int)> dfs = [&](mlir::Value val,
+                                                   int depth) -> int {
+      if (!val || depth > 12)
+        return -1;
+      const void *key = val.getAsOpaquePointer();
+      if (auto it = localScalarToDummyArg.find(key);
+          it != localScalarToDummyArg.end())
+        return it->second;
+      if (auto mit = memo.find(key); mit != memo.end())
+        return mit->second == -2 ? -1 : mit->second;
+      memo[key] = -2; // in-progress cycle guard
+      if (const auto *v = inv.lookupVar(val)) {
+        if (v->dummyArgIdx >= 0 && !v->typeInfo.isArray)
+          return memo[key] = v->dummyArgIdx;
+      }
+      mlir::Operation *def = val.getDefiningOp();
+      if (!def)
+        return memo[key] = -1;
+      if (auto conv = llvm::dyn_cast<fir::ConvertOp>(def))
+        return memo[key] = dfs(conv.getValue(), depth + 1);
+      if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
+        return memo[key] = dfs(nr.getVal(), depth + 1);
+      if (auto ld = llvm::dyn_cast<fir::LoadOp>(def))
+        return memo[key] = dfs(ld.getMemref(), depth + 1);
+      // Propagate through single-variable arithmetic/clamp ops (MAX, MIN, ABS, ADD, SUB)
+      for (mlir::Value opnd : def->getOperands()) {
+        int d = dfs(opnd, depth + 1);
+        if (d >= 0)
+          return memo[key] = d;
+      }
+      return memo[key] = -1;
+    };
+    return dfs(rootVal, 0);
   };
 
   {
@@ -120,7 +128,7 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
         rhs = st.getValue();
       }
       if (lhs && rhs && !lhs.getDefiningOp<hlfir::DesignateOp>()) {
-        int d = traceValueToDummyScalar(rhs, 0);
+        int d = traceValueToDummyScalar(rhs);
         if (d >= 0)
           localScalarToDummyArg[lhs.getAsOpaquePointer()] = d;
       }
@@ -128,7 +136,7 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
   }
 
   auto checkIndexIsDummyScalar = [&](mlir::Value idxVal) -> int {
-    return traceValueToDummyScalar(idxVal, 0);
+    return traceValueToDummyScalar(idxVal);
   };
 
   auto inspectDesignate = [&](hlfir::DesignateOp des,
@@ -317,35 +325,56 @@ CalleeSummaryTable runCalleeSummaryAnalysis(const WholeProgram &wp,
   }
   std::sort(nodes.begin(), nodes.end());
 
-  // Tarjan's SCC yields SCCs in reverse topological order (callees before callers!).
+  // Iterative Tarjan's SCC yields SCCs in reverse topological order (callees before callers!)
+  // using O(1) C++ stack space even on huge call graphs.
   int indexCounter = 0;
   std::unordered_map<std::string, int> indexMap, lowlink;
   std::unordered_set<std::string> onStack;
-  std::vector<std::string> stack;
+  std::vector<std::string> tarjanStack;
   std::vector<std::vector<std::string>> sccs;
 
-  std::function<void(const std::string &)> strongConnect =
-      [&](const std::string &v) {
-        indexMap[v] = lowlink[v] = indexCounter++;
-        stack.push_back(v);
-        onStack.insert(v);
+  struct TarjanFrame {
+    std::string v;
+    const std::vector<std::string> *adj = nullptr;
+    size_t nextIdx = 0;
+  };
+  std::vector<TarjanFrame> dfsStack;
 
-        if (auto it = table.callGraph.find(v); it != table.callGraph.end()) {
-          for (const std::string &w : it->second) {
-            if (!indexMap.count(w)) {
-              strongConnect(w);
-              lowlink[v] = std::min(lowlink[v], lowlink[w]);
-            } else if (onStack.count(w)) {
-              lowlink[v] = std::min(lowlink[v], indexMap[w]);
-            }
-          }
+  for (const std::string &startNode : nodes) {
+    if (indexMap.count(startNode))
+      continue;
+    auto pushNode = [&](const std::string &u) {
+      indexMap[u] = lowlink[u] = indexCounter++;
+      tarjanStack.push_back(u);
+      onStack.insert(u);
+      auto it = table.callGraph.find(u);
+      const std::vector<std::string> *adj =
+          (it != table.callGraph.end()) ? &it->second : nullptr;
+      dfsStack.push_back({u, adj, 0});
+    };
+    pushNode(startNode);
+
+    while (!dfsStack.empty()) {
+      auto &fr = dfsStack.back();
+      if (fr.adj && fr.nextIdx < fr.adj->size()) {
+        const std::string &w = (*fr.adj)[fr.nextIdx++];
+        if (!indexMap.count(w)) {
+          pushNode(w);
+        } else if (onStack.count(w)) {
+          lowlink[fr.v] = std::min(lowlink[fr.v], indexMap[w]);
         }
-
+      } else {
+        std::string v = fr.v;
+        dfsStack.pop_back();
+        if (!dfsStack.empty()) {
+          const std::string &parent = dfsStack.back().v;
+          lowlink[parent] = std::min(lowlink[parent], lowlink[v]);
+        }
         if (lowlink[v] == indexMap[v]) {
           std::vector<std::string> comp;
           while (true) {
-            std::string w = stack.back();
-            stack.pop_back();
+            std::string w = tarjanStack.back();
+            tarjanStack.pop_back();
             onStack.erase(w);
             comp.push_back(w);
             if (w == v)
@@ -353,11 +382,8 @@ CalleeSummaryTable runCalleeSummaryAnalysis(const WholeProgram &wp,
           }
           sccs.push_back(std::move(comp));
         }
-      };
-
-  for (const std::string &n : nodes) {
-    if (!indexMap.count(n))
-      strongConnect(n);
+      }
+    }
   }
 
   // Summarize bottom-up (2 passes within cyclic SCCs for fixpoint).

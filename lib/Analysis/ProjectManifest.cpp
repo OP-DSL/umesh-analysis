@@ -4,6 +4,7 @@
 
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/PrettyStackTrace.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Parser/Parser.h"
 
@@ -98,7 +99,7 @@ static std::optional<int64_t> extractGlobalIntConstant(fir::GlobalOp g) {
     return std::nullopt;
   if (auto initVal = g.getInitVal()) {
     if (auto intAttr = llvm::dyn_cast<mlir::IntegerAttr>(*initVal))
-      return intAttr.getInt();
+      return tryGetInt64(intAttr);
   }
   if (!g.getRegion().empty()) {
     for (mlir::Operation &op : g.getRegion().front()) {
@@ -120,6 +121,10 @@ static void indexLoadedUnits(WholeProgram &wp) {
     if (!lu.module || lu.parseFailed)
       continue;
 
+    llvm::PrettyStackTraceFormat traceUnit(
+        "Indexing HLFIR unit %zu/%zu (%s)", uIdx + 1, wp.units.size(),
+        lu.meta.unitId.c_str());
+
     for (fir::GlobalOp g : lu.module->getOps<fir::GlobalOp>()) {
       lu.globals.push_back(g);
       std::string sym = g.getSymName().str();
@@ -131,9 +136,14 @@ static void indexLoadedUnits(WholeProgram &wp) {
         wp.globalIntConstants[sym] = *c;
     }
 
+    size_t fnIdx = 0;
     for (mlir::func::FuncOp fn : lu.module->getOps<mlir::func::FuncOp>()) {
-      if (fn.isDeclaration())
+      ++fnIdx;
+      if (fn.isDeclaration() || fn.getBlocks().empty())
         continue;
+      llvm::PrettyStackTraceFormat traceFn(
+          "Building FunctionInventory for function #%zu in unit %s", fnIdx,
+          lu.meta.unitId.c_str());
       lu.functions.push_back(buildFunctionInventory(fn));
     }
   }
@@ -154,10 +164,14 @@ loadWholeProgram(const ProjectManifest &manifest, mlir::MLIRContext &ctx) {
   wp.manifest = manifest;
   wp.units.reserve(manifest.units.size());
 
-  for (const auto &u : manifest.units) {
+  for (size_t uIdx = 0; uIdx < manifest.units.size(); ++uIdx) {
+    const auto &u = manifest.units[uIdx];
     LoadedUnit lu;
     lu.meta = u;
     if (u.status == "ok" && !u.hlfirPath.empty()) {
+      llvm::PrettyStackTraceFormat traceParse(
+          "Parsing HLFIR MLIR unit %zu/%zu (%s)", uIdx + 1,
+          manifest.units.size(), u.unitId.c_str());
       auto mod = mlir::parseSourceFile<mlir::ModuleOp>(u.hlfirPath, &ctx);
       if (!mod) {
         lu.parseFailed = true;

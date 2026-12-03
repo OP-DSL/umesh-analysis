@@ -51,8 +51,12 @@ tryEvalConstIntWithGlobals(mlir::Value v, const WholeProgram &wp,
     return tryEvalConstIntWithGlobals(conv.getValue(), wp, depth + 1);
   if (auto ld = llvm::dyn_cast<fir::LoadOp>(def)) {
     mlir::Value addr = unwrapHLFIRValue(ld.getMemref());
+    if (!addr)
+      return std::nullopt;
     if (auto decl = addr.getDefiningOp<hlfir::DeclareOp>())
       addr = unwrapHLFIRValue(decl.getMemref());
+    if (!addr)
+      return std::nullopt;
     if (auto addrOf = addr.getDefiningOp<fir::AddrOfOp>()) {
       std::string sym = addrOf.getSymbol().getRootReference().str();
       if (auto it = wp.globalIntConstants.find(sym);
@@ -74,19 +78,21 @@ extractHandleTableAccess(mlir::Value v, const WholeProgram &wp) {
   if (fieldDes && fieldDes.getComponent().has_value()) {
     std::string fieldName = fieldDes.getComponent()->str();
     mlir::Value parentVal = unwrapHLFIRValue(fieldDes.getMemref());
-    if (auto elemDes = parentVal.getDefiningOp<hlfir::DesignateOp>()) {
-      if (elemDes.getIndices().size() == 1) {
-        auto idxC =
-            tryEvalConstIntWithGlobals(elemDes.getIndices().front(), wp);
-        if (idxC) {
-          auto elemTypeInfo = inspectFortranType(elemDes.getType());
-          if (elemTypeInfo.isDerivedType &&
-              !elemTypeInfo.derivedTypeName.empty()) {
-            HandleAccessKey hk;
-            hk.recordTypeName = elemTypeInfo.derivedTypeName;
-            hk.constantIndex = *idxC;
-            hk.fieldName = fieldName;
-            return hk;
+    if (parentVal) {
+      if (auto elemDes = parentVal.getDefiningOp<hlfir::DesignateOp>()) {
+        if (elemDes.getIndices().size() == 1) {
+          auto idxC =
+              tryEvalConstIntWithGlobals(elemDes.getIndices().front(), wp);
+          if (idxC) {
+            auto elemTypeInfo = inspectFortranType(elemDes.getType());
+            if (elemTypeInfo.isDerivedType &&
+                !elemTypeInfo.derivedTypeName.empty()) {
+              HandleAccessKey hk;
+              hk.recordTypeName = elemTypeInfo.derivedTypeName;
+              hk.constantIndex = *idxC;
+              hk.fieldName = fieldName;
+              return hk;
+            }
           }
         }
       }
@@ -115,6 +121,8 @@ extractHandleTableAccess(mlir::Value v, const WholeProgram &wp) {
 std::optional<std::pair<std::string, std::string>>
 extractDerivedComponentArray(mlir::Value v, const FunctionInventory &inv) {
   mlir::Value cur = unwrapHLFIRValue(v);
+  if (!cur)
+    return std::nullopt;
   auto des = cur.getDefiningOp<hlfir::DesignateOp>();
   if (!des || !des.getComponent().has_value())
     return std::nullopt;
@@ -258,15 +266,20 @@ detectPointerBindInFunc(const FunctionInventory &inv) {
   // Propagate through hlfir.assign %expr(%tmpCptr) to %caddrSlot
   walkOpsIterative<hlfir::AssignOp>(fn.getOperation(), [&](hlfir::AssignOp asgn) {
     mlir::Value rhs = unwrapHLFIRValue(asgn.getRhs());
+    if (!rhs)
+      return;
     if (auto decl = rhs.getDefiningOp<hlfir::DeclareOp>())
       rhs = decl.getMemref();
+    if (!rhs)
+      return;
     auto it = tmpCptrToSrcArg.find(rhs.getAsOpaquePointer());
     if (it != tmpCptrToSrcArg.end()) {
       cptrSlotToSrcArg[asgn.getLhs().getAsOpaquePointer()] = it->second;
       if (auto decl = asgn.getLhs().getDefiningOp<hlfir::DeclareOp>()) {
         cptrSlotToSrcArg[decl.getResult(0).getAsOpaquePointer()] = it->second;
         cptrSlotToSrcArg[decl.getResult(1).getAsOpaquePointer()] = it->second;
-        cptrSlotToSrcArg[decl.getMemref().getAsOpaquePointer()] = it->second;
+        if (decl.getMemref())
+          cptrSlotToSrcArg[decl.getMemref().getAsOpaquePointer()] = it->second;
       }
     }
   });
@@ -288,13 +301,17 @@ detectPointerBindInFunc(const FunctionInventory &inv) {
     int srcArgIdx = -1;
     // Case 1: C_F_POINTER via caddr
     mlir::Value ptrVal = embox.getMemref();
-    if (auto conv = ptrVal.getDefiningOp<fir::ConvertOp>())
-      ptrVal = conv.getValue();
-    if (auto ld = ptrVal.getDefiningOp<fir::LoadOp>()) {
-      if (auto coord = ld.getMemref().getDefiningOp<fir::CoordinateOp>()) {
-        auto it = cptrSlotToSrcArg.find(coord.getRef().getAsOpaquePointer());
-        if (it != cptrSlotToSrcArg.end())
-          srcArgIdx = it->second;
+    if (ptrVal) {
+      if (auto conv = ptrVal.getDefiningOp<fir::ConvertOp>())
+        ptrVal = conv.getValue();
+    }
+    if (ptrVal) {
+      if (auto ld = ptrVal.getDefiningOp<fir::LoadOp>()) {
+        if (auto coord = ld.getMemref().getDefiningOp<fir::CoordinateOp>()) {
+          auto it = cptrSlotToSrcArg.find(coord.getRef().getAsOpaquePointer());
+          if (it != cptrSlotToSrcArg.end())
+            srcArgIdx = it->second;
+        }
       }
     }
     // Case 2: Direct Fortran pointer assignment `dst%ptr => src`
@@ -412,7 +429,8 @@ StorageRegistry runStorageIdentityAnalysis(const WholeProgram &wp) {
       if (it == reg.pointerBindHelpers.end())
         continue;
       const auto &sum = it->second;
-      if (static_cast<size_t>(sum.srcArrayParamIdx) >= cs.operands.size() ||
+      if (sum.srcArrayParamIdx < 0 || sum.dstHandleParamIdx < 0 ||
+          static_cast<size_t>(sum.srcArrayParamIdx) >= cs.operands.size() ||
           static_cast<size_t>(sum.dstHandleParamIdx) >= cs.operands.size())
         continue;
 
@@ -476,6 +494,8 @@ StorageRegistry runStorageIdentityAnalysis(const WholeProgram &wp) {
           pendingBounds[boxRef.getAsOpaquePointer()].emplace_back(*dimC, ubExpr);
       } else if (cs.runtimeCategory == "alloc" && !cs.operands.empty()) {
         mlir::Value boxRef = unwrapHLFIRValue(cs.operands[0]);
+        if (!boxRef)
+          continue;
         std::string targetId;
         std::string targetName;
         std::string kind = "module_global";
@@ -510,6 +530,8 @@ StorageRegistry runStorageIdentityAnalysis(const WholeProgram &wp) {
         }
       } else if (cs.runtimeCategory == "move_alloc" && cs.operands.size() >= 2) {
         mlir::Value toBox = unwrapHLFIRValue(cs.operands[1]);
+        if (!toBox)
+          continue;
         if (const auto *v = inv->lookupVar(toBox); v && v->isGlobal) {
           std::string id = "global:" + v->globalSymbol;
           auto &obj = reg.getOrCreate(id, v->shortName, "module_global");

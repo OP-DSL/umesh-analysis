@@ -29,12 +29,14 @@ RUN source /opt/rh/gcc-toolset-13/enable \
       --build-dir /tmp/llvm-build \
       --clean-build \
  && cmake -S /src -B /tmp/fua-build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
       -DFUA_LLVM_PREFIX=/opt/llvm-flang \
       -DCMAKE_INSTALL_PREFIX=/opt/umesh-analysis \
  && cmake --build /tmp/fua-build -j "$(nproc)" \
  && ctest --test-dir /tmp/fua-build --output-on-failure \
  && cmake --install /tmp/fua-build \
+ && if [ -x /opt/llvm-flang/bin/llvm-symbolizer ]; then cp -L /opt/llvm-flang/bin/llvm-symbolizer /opt/umesh-analysis/bin/llvm-symbolizer; fi \
  && rm -rf /tmp/fua-build /src/third_party
 
 FROM rockylinux:9 AS runtime

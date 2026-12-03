@@ -27,14 +27,16 @@ RUN bash /src/scripts/install-deps-ubuntu.sh --llvm-major "${LLVM_MAJOR}"
 
 COPY . /src
 RUN cmake -S /src -B /tmp/fua-build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
       -DCMAKE_C_COMPILER="/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" \
       -DCMAKE_CXX_COMPILER="/usr/lib/llvm-${LLVM_MAJOR}/bin/clang++" \
       -DFUA_LLVM_PREFIX="/usr/lib/llvm-${LLVM_MAJOR}" \
       -DCMAKE_INSTALL_PREFIX=/opt/umesh-analysis \
  && cmake --build /tmp/fua-build -j "$(nproc)" \
  && ctest --test-dir /tmp/fua-build --output-on-failure \
- && cmake --install /tmp/fua-build
+ && cmake --install /tmp/fua-build \
+ && cp -L "/usr/lib/llvm-${LLVM_MAJOR}/bin/llvm-symbolizer" /opt/umesh-analysis/bin/llvm-symbolizer
 
 # --- Stage 2: Lean runtime image (fua-analyze, fua-opt, fua-extract, flang) --
 FROM ubuntu:24.04 AS runtime

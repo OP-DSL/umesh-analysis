@@ -625,6 +625,115 @@ def main() -> int:
             "600-branch else-if mesh loop classified op2_conformant",
         )
 
+        # Verify crash-resilience edge cases (scalar assignment cycles, self-recursive
+        # derived types in anonymized reproducers, INTEGER(16) wide constants,
+        # exponential SymbolicExpr DAG chains, and string-trim else-if chains).
+        edge_src = tmp / "edge_src"
+        edge_ext = tmp / "edge_extract"
+        edge_rep = tmp / "edge_report"
+        edge_src.mkdir(parents=True)
+        (edge_src / "crash_edge_cases.f90").write_text(
+            "\n".join(
+                [
+                    "module mod_secret_edges",
+                    "  implicit none",
+                    "  type :: secret_grid_t",
+                    "    integer :: ncell",
+                    "    real(8), allocatable :: x(:)",
+                    "    type(secret_grid_t), pointer :: coarse => null()",
+                    "  end type secret_grid_t",
+                    "contains",
+                    "  subroutine scalar_cycle_caller(n)",
+                    "    integer, intent(in) :: n",
+                    "    integer :: a, b",
+                    "    a = b",
+                    "    b = a",
+                    "    call scalar_cycle_callee(a)",
+                    "  end subroutine scalar_cycle_caller",
+                    "  subroutine scalar_cycle_callee(k)",
+                    "    integer, intent(in) :: k",
+                    "    if (k > 0) print *, k",
+                    "  end subroutine scalar_cycle_callee",
+                    "  subroutine recursive_type_and_i128(g, n)",
+                    "    type(secret_grid_t), intent(inout) :: g",
+                    "    integer, intent(in) :: n",
+                    "    integer(16) :: bigi",
+                    "    integer :: i",
+                    "    bigi = 1234567890123456789_16 * 1000000000000_16",
+                    "    do i = 1, n",
+                    "      call secret_ext_helper(g%coarse, bigi)",
+                    "      g%x(i) = g%coarse%x(i) + real(bigi, 8)",
+                    "    end do",
+                    "  end subroutine recursive_type_and_i128",
+                    "  subroutine expr_dag_stress(a, b, key, n)",
+                    "    integer, intent(in) :: a(:), n",
+                    "    real(8), intent(inout) :: b(:)",
+                    "    character(len=*), intent(in) :: key",
+                    "    integer :: i, k",
+                    "    do i = 1, n",
+                    "      k = a(i)",
+                ]
+                + ["      k = k + k" for _ in range(30)]
+                + [
+                    "      if (trim(key) == 'opt0') then",
+                    "        b(i) = real(k, 8)",
+                ]
+                + [
+                    f"      else if (trim(key) == 'opt{j}') then\n        b(i) = {j}.0d0"
+                    for j in range(1, 50)
+                ]
+                + [
+                    "      end if",
+                    "    end do",
+                    "  end subroutine expr_dag_stress",
+                    "end module mod_secret_edges",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        edge_ext_cmd = [
+            sys.executable,
+            args.fua_extract,
+            "scan",
+            str(edge_src),
+            "--out-dir",
+            str(edge_ext),
+            "--project-name",
+            "SecretEdgeProj",
+            "--fua-opt",
+            args.fua_opt,
+        ]
+        if args.flang_root:
+            edge_ext_cmd += ["--flang-root", args.flang_root]
+        p_eext = subprocess.run(edge_ext_cmd, capture_output=True, text=True, timeout=60)
+        assert_true(
+            p_eext.returncode == 0,
+            f"crash edge-case fixture extracted cleanly (rc={p_eext.returncode})\nSTDERR:\n{p_eext.stderr}",
+        )
+        p_eana = subprocess.run(
+            [
+                args.fua_analyze,
+                "--manifest",
+                str(edge_ext / "project.fua.json"),
+                "--out-dir",
+                str(edge_rep),
+                "-v",
+                "--emit-reports",
+                "--emit-op2map",
+                "--emit-umesh",
+                "--emit-llm-diagnostics",
+                "--verify-redaction",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert_true(
+            p_eana.returncode == 0 and "audit=PASSED (0 leaks)" in p_eana.stdout,
+            f"fua-analyze handled scalar cycle, self-recursive RecordType, i128, and DAG blowup cleanly with 0 leaks (rc={p_eana.returncode})\nSTDOUT:\n{p_eana.stdout}\nSTDERR:\n{p_eana.stderr}",
+        )
+
     print("FUA-EXTRACT RESILIENCE TEST PASSED!")
     return 0
 

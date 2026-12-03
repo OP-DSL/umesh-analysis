@@ -2,6 +2,8 @@
 
 #include "FUA/Analysis/InterproceduralBinding.h"
 
+#include "llvm/Support/PrettyStackTrace.h"
+
 #include <algorithm>
 #include <queue>
 #include <sstream>
@@ -27,24 +29,31 @@ std::string CallContextBinding::signatureKey() const {
 
 // Extract symbolic scalar expression from a pass-by-reference actual argument
 // (e.g. `hlfir.designate (hlfir.designate %runtime{"sizes"}){"nel"}` -> ScalarVar("sizes%nel")).
-static ExprPtr extractActualScalarBinding(
+static ExprPtr extractActualScalarBindingImpl(
     mlir::Value actual, const FunctionInventory &callerInv,
-    const CallContextBinding &callerCtx, const WholeProgram &wp) {
-  if (!actual)
+    const CallContextBinding &callerCtx, const WholeProgram &wp,
+    std::unordered_set<const void *> &visitedVars, int depth) {
+  if (!actual || depth > 16)
     return nullptr;
 
   // Check constant integer (including hlfir.associate of constant)
-  if (auto c = tryEvalConstInt(unwrapHLFIRValue(actual)))
+  mlir::Value cur = unwrapHLFIRValue(actual);
+  if (!cur)
+    return nullptr;
+  if (auto c = tryEvalConstInt(cur))
     return SymbolicExpr::makeConst(*c);
 
   // Trace derived-type field ref chain: e.g. runtime%sizes%nel or sizes%nel1
-  mlir::Value cur = unwrapHLFIRValue(actual);
   if (auto des = cur.getDefiningOp<hlfir::DesignateOp>()) {
     if (des.getComponent().has_value() && des.getIndices().empty()) {
       std::vector<std::string> fields;
       std::string leafRecordName;
       mlir::Value walk = cur;
-      while (auto d = walk.getDefiningOp<hlfir::DesignateOp>()) {
+      int guard = 0;
+      while (walk && guard++ < 16) {
+        auto d = walk.getDefiningOp<hlfir::DesignateOp>();
+        if (!d)
+          break;
         if (d.getComponent().has_value()) {
           if (leafRecordName.empty()) {
             auto pTy = inspectFortranType(d.getMemref().getType());
@@ -79,23 +88,31 @@ static ExprPtr extractActualScalarBinding(
       return it->second;
 
     if (v->dummyArgIdx < 0 && !v->isGlobal && !v->typeInfo.isArray) {
-      // Check single-assignment local scalar in caller
-      ExprPtr found;
-      int assignCount = 0;
-      mlir::func::FuncOp callerFn = callerInv.funcOp;
-      walkOpsIterative<hlfir::AssignOp>(callerFn.getOperation(), [&](hlfir::AssignOp asgn) {
-        if (asgn.getLhs() == v->hlfirBase || asgn.getLhs() == v->firBase) {
-          ++assignCount;
-          if (assignCount == 1) {
-            if (auto ld = asgn.getRhs().getDefiningOp<fir::LoadOp>()) {
-              found = extractActualScalarBinding(ld.getMemref(), callerInv,
-                                                 callerCtx, wp);
-            }
-          }
+      const void *varTag =
+          v->hlfirBase ? v->hlfirBase.getAsOpaquePointer() : static_cast<const void *>(v);
+      if (visitedVars.insert(varTag).second) {
+        // Count assignments first so cycles like `a = b; b = a` or multi-assign
+        // locals never recurse unboundedly.
+        int assignCount = 0;
+        mlir::Value singleLoadMemref = nullptr;
+        mlir::func::FuncOp callerFn = callerInv.funcOp;
+        walkOpsIterative<hlfir::AssignOp>(
+            callerFn.getOperation(), [&](hlfir::AssignOp asgn) {
+              if (asgn.getLhs() == v->hlfirBase || asgn.getLhs() == v->firBase) {
+                ++assignCount;
+                if (assignCount == 1) {
+                  if (auto ld = asgn.getRhs().getDefiningOp<fir::LoadOp>())
+                    singleLoadMemref = ld.getMemref();
+                }
+              }
+            });
+        if (assignCount == 1 && singleLoadMemref) {
+          if (auto found = extractActualScalarBindingImpl(
+                  singleLoadMemref, callerInv, callerCtx, wp, visitedVars,
+                  depth + 1))
+            return found;
         }
-      });
-      if (assignCount == 1 && found)
-        return found;
+      }
     }
 
     if (v->isGlobal) {
@@ -110,6 +127,14 @@ static ExprPtr extractActualScalarBinding(
   }
 
   return nullptr;
+}
+
+static ExprPtr extractActualScalarBinding(
+    mlir::Value actual, const FunctionInventory &callerInv,
+    const CallContextBinding &callerCtx, const WholeProgram &wp) {
+  std::unordered_set<const void *> visitedVars;
+  return extractActualScalarBindingImpl(actual, callerInv, callerCtx, wp,
+                                        visitedVars, 0);
 }
 
 // Resolve an actual array argument to its canonical (storageId, displayName).
@@ -169,8 +194,16 @@ WholeProgramAnalysisResult
 runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints,
                             bool strictConsoleIO) {
   WholeProgramAnalysisResult res;
-  res.storage = runStorageIdentityAnalysis(wp);
-  res.calleeSummaries = runCalleeSummaryAnalysis(wp, hints);
+  {
+    llvm::PrettyStackTraceString tracePhase("Phase: StorageIdentityAnalysis");
+    res.storage = runStorageIdentityAnalysis(wp);
+  }
+  {
+    llvm::PrettyStackTraceString tracePhase("Phase: CalleeSummaryAnalysis");
+    res.calleeSummaries = runCalleeSummaryAnalysis(wp, hints);
+  }
+
+  llvm::PrettyStackTraceString traceBind("Phase: InterproceduralBinding");
 
   // Top-down worklist propagation of call contexts (bounded to max 8 distinct contexts per function
   // to stay fast on large codebases while preserving polymorphic kernels like nel vs ncp!).
@@ -318,10 +351,14 @@ runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints,
   }
 
   // Run LoopAccessAnalysis for every function under each distinct context!
-  for (const std::string &sym : allSyms) {
+  for (size_t fnIdx = 0; fnIdx < allSyms.size(); ++fnIdx) {
+    const std::string &sym = allSyms[fnIdx];
     const FunctionInventory &inv = *wp.funcBySymbol.at(sym);
     if (inv.isDeclaration)
       continue;
+    llvm::PrettyStackTraceFormat traceLoop(
+        "Phase: LoopAccessAnalysis (function %zu/%zu)", fnIdx + 1,
+        allSyms.size());
     // Skip pointer-binding allocator utility helpers (data_entry*, data_reset*)?
     // No — analyze everything; MeshDiscovery/OffLoopAudit will classify non-mesh cleanly!
 

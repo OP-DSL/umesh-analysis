@@ -58,6 +58,14 @@ struct SymbolicExpr {
   ExprPtr lhs;
   ExprPtr rhs;
 
+  // Bounded DAG complexity metadata (prevents exponential blowup / stack overflow
+  // when a local scalar is repeatedly reassigned inside a loop body).
+  int treeDepth = 0;
+  int treeSize = 1;
+
+  static constexpr int kMaxTreeDepth = 24;
+  static constexpr int kMaxTreeSize = 256;
+
   // Constructors / helpers
   static ExprPtr makeConst(int64_t v);
   static ExprPtr makeScalar(std::string canonicalKey, std::string displayName);

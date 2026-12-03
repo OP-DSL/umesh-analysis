@@ -77,19 +77,21 @@ std::string extractShortVarName(llvm::StringRef uniqName) {
   return uniqName.str();
 }
 
-static mlir::FileLineColLoc findFileLineCol(mlir::Location loc) {
+static mlir::FileLineColLoc findFileLineCol(mlir::Location loc, int depth = 0) {
+  if (depth > 32)
+    return nullptr;
   if (auto flc = llvm::dyn_cast<mlir::FileLineColLoc>(loc))
     return flc;
   if (auto fused = llvm::dyn_cast<mlir::FusedLoc>(loc)) {
     for (mlir::Location sub : fused.getLocations()) {
-      if (auto flc = findFileLineCol(sub))
+      if (auto flc = findFileLineCol(sub, depth + 1))
         return flc;
     }
   }
   if (auto cs = llvm::dyn_cast<mlir::CallSiteLoc>(loc))
-    return findFileLineCol(cs.getCallee());
+    return findFileLineCol(cs.getCallee(), depth + 1);
   if (auto named = llvm::dyn_cast<mlir::NameLoc>(loc))
-    return findFileLineCol(named.getChildLoc());
+    return findFileLineCol(named.getChildLoc(), depth + 1);
   return nullptr;
 }
 
@@ -295,8 +297,10 @@ bool isConsoleUnitValue(
       if (auto mod = contextOp->getParentOfType<mlir::ModuleOp>()) {
         if (auto g = mod.lookupSymbol<fir::GlobalOp>(sym)) {
           if (auto initAttr = g.getInitVal()) {
-            if (auto intAttr = llvm::dyn_cast<mlir::IntegerAttr>(*initAttr))
-              return isConsoleUnitNumber(intAttr.getInt());
+            if (auto intAttr = llvm::dyn_cast<mlir::IntegerAttr>(*initAttr)) {
+              if (auto v = tryGetInt64(intAttr))
+                return isConsoleUnitNumber(*v);
+            }
           }
           if (!g.getRegion().empty()) {
             for (mlir::Operation &gop : g.getRegion().front()) {
@@ -371,15 +375,24 @@ std::string classifyFortranIoCall(
   // returned by `_FortranAioBegin*` as operand 0.
   if (!args.empty()) {
     mlir::Value cookie = args[0];
-    while (auto conv = cookie.getDefiningOp<fir::ConvertOp>())
-      cookie = conv.getValue();
-    if (auto beginCall = cookie.getDefiningOp<fir::CallOp>()) {
-      if (auto sym = beginCall.getCalleeAttr())
-        return classifyFortranIoCall(beginCall, sym.getRootReference(),
+    int guard = 0;
+    while (cookie && guard++ < 16) {
+      if (auto conv = cookie.getDefiningOp<fir::ConvertOp>()) {
+        cookie = conv.getValue();
+        continue;
+      }
+      break;
+    }
+    if (cookie) {
+      if (auto beginCall = cookie.getDefiningOp<fir::CallOp>()) {
+        if (auto sym = beginCall.getCalleeAttr())
+          return classifyFortranIoCall(beginCall, sym.getRootReference(),
+                                       globalIntConstants, depth + 1);
+      } else if (auto beginFCall =
+                     cookie.getDefiningOp<mlir::func::CallOp>()) {
+        return classifyFortranIoCall(beginFCall, beginFCall.getCallee(),
                                      globalIntConstants, depth + 1);
-    } else if (auto beginFCall = cookie.getDefiningOp<mlir::func::CallOp>()) {
-      return classifyFortranIoCall(beginFCall, beginFCall.getCallee(),
-                                   globalIntConstants, depth + 1);
+      }
     }
   }
   return "io";
@@ -395,6 +408,15 @@ std::string classifyRuntimeCall(
   return classifyRuntimeCallee(callee);
 }
 
+std::optional<int64_t> tryGetInt64(mlir::IntegerAttr attr) {
+  if (!attr)
+    return std::nullopt;
+  const llvm::APInt &v = attr.getValue();
+  if (v.getSignificantBits() > 64)
+    return std::nullopt;
+  return v.getSExtValue();
+}
+
 std::optional<int64_t> tryEvalConstInt(mlir::Value v, int depth) {
   if (!v || depth > 16)
     return std::nullopt;
@@ -403,7 +425,7 @@ std::optional<int64_t> tryEvalConstInt(mlir::Value v, int depth) {
     return std::nullopt;
   if (auto cst = llvm::dyn_cast<mlir::arith::ConstantOp>(def)) {
     if (auto intAttr = llvm::dyn_cast<mlir::IntegerAttr>(cst.getValue()))
-      return intAttr.getInt();
+      return tryGetInt64(intAttr);
   }
   if (auto conv = llvm::dyn_cast<fir::ConvertOp>(def))
     return tryEvalConstInt(conv.getValue(), depth + 1);
@@ -512,6 +534,8 @@ ExprPtr evalExtentExpr(mlir::Value v, const FunctionInventory &inv, int depth) {
       int guard = 0;
       while (cur && guard++ < 12) {
         cur = inv.resolveLocalPointer(cur);
+        if (!cur)
+          break;
         if (auto d = cur.getDefiningOp<hlfir::DesignateOp>()) {
           if (d.getComponent().has_value())
             path.push_back(d.getComponent()->str());
@@ -593,12 +617,14 @@ mlir::Value FunctionInventory::resolveLocalPointer(mlir::Value v,
   if (!v || depth > 8)
     return v;
   mlir::Value cur = unwrapHLFIRValue(v);
-  if (auto it = localPtrAliases.find(cur.getAsOpaquePointer());
-      it != localPtrAliases.end() && it->second != cur) {
-    return resolveLocalPointer(it->second, depth + 1);
+  if (cur) {
+    if (auto it = localPtrAliases.find(cur.getAsOpaquePointer());
+        it != localPtrAliases.end() && it->second && it->second != cur) {
+      return resolveLocalPointer(it->second, depth + 1);
+    }
   }
   if (auto it = localPtrAliases.find(v.getAsOpaquePointer());
-      it != localPtrAliases.end() && it->second != v) {
+      it != localPtrAliases.end() && it->second && it->second != v) {
     return resolveLocalPointer(it->second, depth + 1);
   }
   return v;
@@ -613,6 +639,8 @@ static std::vector<CFGNaturalLoop> detectCFGLoops(mlir::func::FuncOp funcOp) {
   std::unordered_map<mlir::Block *, size_t> headerToLoopIdx;
 
   for (mlir::Block &blk : funcOp.getBlocks()) {
+    if (!domInfo.isReachableFromEntry(&blk))
+      continue;
     for (mlir::Block *succ : blk.getSuccessors()) {
       if (!domInfo.dominates(succ, &blk))
         continue;
@@ -660,7 +688,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
   inv.symName = funcOp.getSymName().str();
   inv.displayName = demangleFlangSymbol(inv.symName);
   inv.sourceLoc = formatSourceLoc(funcOp.getLoc());
-  inv.isDeclaration = funcOp.isDeclaration();
+  inv.isDeclaration = funcOp.isDeclaration() || funcOp.getBlocks().empty();
   if (inv.isDeclaration)
     return inv;
 
@@ -706,17 +734,19 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
 
     // Check if dummy arg
     mlir::Value unwrapped = unwrapHLFIRValue(info.memref);
-    if (auto barg = llvm::dyn_cast<mlir::BlockArgument>(unwrapped)) {
-      if (barg.getOwner() == &funcOp.front()) {
-        info.dummyArgIdx = static_cast<int>(barg.getArgNumber());
-      }
-    } else if (auto addrOf = unwrapped.getDefiningOp<fir::AddrOfOp>()) {
-      info.isGlobal = true;
-      info.globalSymbol = addrOf.getSymbol().getRootReference().str();
-    } else if (auto unbox = unwrapped.getDefiningOp<fir::UnboxCharOp>()) {
-      if (auto barg = llvm::dyn_cast<mlir::BlockArgument>(unbox.getBoxchar())) {
-        if (barg.getOwner() == &funcOp.front())
+    if (unwrapped) {
+      if (auto barg = llvm::dyn_cast<mlir::BlockArgument>(unwrapped)) {
+        if (barg.getOwner() == &funcOp.front()) {
           info.dummyArgIdx = static_cast<int>(barg.getArgNumber());
+        }
+      } else if (auto addrOf = unwrapped.getDefiningOp<fir::AddrOfOp>()) {
+        info.isGlobal = true;
+        info.globalSymbol = addrOf.getSymbol().getRootReference().str();
+      } else if (auto unbox = unwrapped.getDefiningOp<fir::UnboxCharOp>()) {
+        if (auto barg = llvm::dyn_cast<mlir::BlockArgument>(unbox.getBoxchar())) {
+          if (barg.getOwner() == &funcOp.front())
+            info.dummyArgIdx = static_cast<int>(barg.getArgNumber());
+        }
       }
     }
 

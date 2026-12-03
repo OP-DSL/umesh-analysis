@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -123,9 +124,11 @@ public:
     //    block arguments, attributes) is rewritten consistently!
     mlir::AttrTypeReplacer replacer;
 
-    replacer.addReplacement([&](fir::RecordType recTy) -> mlir::Type {
-      return anonymizeRecordType(recTy, replacer);
-    });
+    replacer.addReplacement(
+        [&](fir::RecordType recTy)
+            -> std::pair<mlir::Type, mlir::WalkResult> {
+          return {getOrQueueAnonRecordType(recTy), mlir::WalkResult::skip()};
+        });
 
     replacer.addReplacement([&](mlir::FlatSymbolRefAttr symRef) -> mlir::Attribute {
       std::string orig = symRef.getValue().str();
@@ -226,12 +229,15 @@ public:
     });
 
     // Apply deep type & symbol-ref replacement across the entire module iteratively
-    // (avoids MLIR's recursive AttrTypeReplacer::recursivelyReplaceElementsIn walk).
+    // (avoids MLIR's recursive AttrTypeReplacer::recursivelyReplaceElementsIn walk),
+    // then finalize queued RecordTypes in a second non-reentrant pass so self-recursive
+    // and mutually-recursive derived types anonymize cleanly with zero leaks!
     walkOpsIterative(mod.getOperation(), [&](mlir::Operation *op) {
       replacer.replaceElementsIn(op, /*replaceAttrs=*/true,
                                  /*replaceLocs=*/false,
                                  /*replaceTypes=*/true);
     });
+    finalizePendingRecordTypes(replacer);
 
     // 4. Rename op-level names, locations, attributes, string globals, and numeric constants.
     size_t lineCounter = 1;
@@ -256,13 +262,11 @@ public:
       // Rename func arg attributes (`fir.bindc_name`) & arg locs
       if (auto fn = llvm::dyn_cast<mlir::func::FuncOp>(op)) {
         for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
-          if (fn.getArgAttr(i, "fir.bindc_name")) {
+          if (auto bn = fn.getArgAttrOfType<mlir::StringAttr>(i, "fir.bindc_name")) {
             fn.setArgAttr(i, "fir.bindc_name",
-                          mlir::StringAttr::get(ctx_, mapVarName(
-                              fn.getArgAttrOfType<mlir::StringAttr>(i, "fir.bindc_name")
-                                  .getValue())));
+                          mlir::StringAttr::get(ctx_, mapVarName(bn.getValue())));
           }
-          if (!fn.isDeclaration())
+          if (!fn.isDeclaration() && !fn.getBlocks().empty())
             fn.getArgument(i).setLoc(
                 mlir::FileLineColLoc::get(ctx_, "unit_0001", 1, i + 1));
         }
@@ -371,8 +375,8 @@ public:
         mlir::Attribute val = cst.getValue();
         if (opts_.scrubFloatConstants) {
           if (auto fp = llvm::dyn_cast<mlir::FloatAttr>(val)) {
-            double d = fp.getValueAsDouble();
-            double canon = (d == 0.0) ? 0.0 : (d > 0.0 ? 1.0 : -1.0);
+            const llvm::APFloat &apf = fp.getValue();
+            double canon = apf.isZero() ? 0.0 : (apf.isNegative() ? -1.0 : 1.0);
             cst.setValueAttr(mlir::FloatAttr::get(fp.getType(), canon));
           }
         }
@@ -380,10 +384,19 @@ public:
           if (auto ia = llvm::dyn_cast<mlir::IntegerAttr>(val)) {
             mlir::Type ity = ia.getType();
             if (!ity.isInteger(1)) {
-              int64_t v = ia.getInt();
-              if (!isStructuralSmallInt(v)) {
-                int64_t canon = v > 0 ? 100 : -100;
-                cst.setValueAttr(mlir::IntegerAttr::get(ity, canon));
+              const llvm::APInt &api = ia.getValue();
+              if (api.getSignificantBits() <= 64) {
+                int64_t v = api.getSExtValue();
+                if (!isStructuralSmallInt(v)) {
+                  int64_t canon = v > 0 ? 100 : -100;
+                  cst.setValueAttr(mlir::IntegerAttr::get(ity, canon));
+                }
+              } else {
+                // Wide integers (e.g., Fortran INTEGER(16) / i128): scrub without
+                // calling getSExtValue(), which asserts <= 64 significant bits.
+                int64_t canon = api.isNegative() ? -100 : 100;
+                cst.setValueAttr(mlir::IntegerAttr::get(
+                    ity, llvm::APInt(api.getBitWidth(), canon, /*isSigned=*/true)));
               }
             }
           }
@@ -412,18 +425,26 @@ private:
     return mapped;
   }
 
-  fir::RecordType anonymizeRecordType(fir::RecordType origRec,
-                                      mlir::AttrTypeReplacer &replacer) {
+  fir::RecordType getOrQueueAnonRecordType(fir::RecordType origRec) {
     std::string origName = origRec.getName().str();
     if (auto it = recMap_.find(origName); it != recMap_.end())
       return it->second;
 
     std::string anonName = padId("T", ++recCounter_);
     fir::RecordType anonRec = fir::RecordType::get(ctx_, anonName);
-    // Insert into map BEFORE recursing to handle self-recursive types safely!
     recMap_[origName] = anonRec;
+    pendingRecords_.emplace_back(origRec, anonRec);
+    return anonRec;
+  }
 
-    if (origRec.isFinalized()) {
+  void finalizePendingRecordTypes(mlir::AttrTypeReplacer &replacer) {
+    while (!pendingRecords_.empty()) {
+      auto [origRec, anonRec] = pendingRecords_.front();
+      pendingRecords_.pop_front();
+      if (!origRec.isFinalized() || anonRec.isFinalized())
+        continue;
+
+      std::string origName = origRec.getName().str();
       fir::RecordType::TypeVector anonLenParams;
       size_t lpIdx = 0;
       for (const auto &[lpName, lpTy] : origRec.getLenParamList()) {
@@ -460,7 +481,6 @@ private:
         anonRec.finalize(anonLenParams, anonFields);
       }
     }
-    return anonRec;
   }
 
   mlir::MLIRContext *ctx_;
@@ -471,6 +491,7 @@ private:
   std::unordered_map<std::string, std::string> symMap_;
   std::unordered_map<std::string, std::string> varMap_;
   std::unordered_map<std::string, fir::RecordType> recMap_;
+  std::deque<std::pair<fir::RecordType, fir::RecordType>> pendingRecords_;
   std::unordered_map<std::string, std::string> fieldNameMap_;
   std::unordered_map<std::string, std::set<std::string>> referencedFields_;
   std::set<std::string> unsafeToDropFields_;

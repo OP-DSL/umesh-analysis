@@ -38,7 +38,8 @@ From: ubuntu:24.04
     bash /opt/src/umesh-analysis/scripts/install-deps-ubuntu.sh --llvm-major "${LLVM_MAJOR}"
 
     cmake -S /opt/src/umesh-analysis -B /tmp/fua-build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
       -DCMAKE_C_COMPILER="/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" \
       -DCMAKE_CXX_COMPILER="/usr/lib/llvm-${LLVM_MAJOR}/bin/clang++" \
       -DFUA_LLVM_PREFIX="/usr/lib/llvm-${LLVM_MAJOR}" \

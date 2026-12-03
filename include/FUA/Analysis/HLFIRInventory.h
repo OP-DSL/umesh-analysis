@@ -125,6 +125,10 @@ std::string classifyRuntimeCall(
     mlir::Operation *callOp, llvm::StringRef callee,
     const std::unordered_map<std::string, int64_t> *globalIntConstants = nullptr);
 
+// Helper: safely extract a signed 64-bit integer from an IntegerAttr (returns
+// nullopt for >64-bit integers such as Fortran INTEGER(16) / i128).
+std::optional<int64_t> tryGetInt64(mlir::IntegerAttr attr);
+
 // Helper: try evaluating an SSA integer value as a compile-time constant.
 std::optional<int64_t> tryEvalConstInt(mlir::Value v, int depth = 0);
 

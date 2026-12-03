@@ -99,21 +99,22 @@ std::string extractExtentScalarLeaf(const ExprPtr &expr) {
     return extractExtentScalarLeaf(expr->affineBase);
   if (expr->kind == ExprKind::Binary) {
     std::vector<std::string> leaves;
-    std::function<void(const ExprPtr &)> collect = [&](const ExprPtr &e) {
-      if (!e)
+    std::function<void(const ExprPtr &, int)> collect = [&](const ExprPtr &e,
+                                                            int depth) {
+      if (!e || depth > 24)
         return;
       if (e->kind == ExprKind::ScalarVar) {
         std::string lf = extractLeafName(e->name);
         if (!lf.empty())
           leaves.push_back(lf);
       } else if (e->kind == ExprKind::Affine) {
-        collect(e->affineBase);
+        collect(e->affineBase, depth + 1);
       } else if (e->kind == ExprKind::Binary) {
-        collect(e->lhs);
-        collect(e->rhs);
+        collect(e->lhs, depth + 1);
+        collect(e->rhs, depth + 1);
       }
     };
-    collect(expr);
+    collect(expr, 0);
     if (leaves.empty())
       return "";
     // Prefer primary entity count over boundary/ghost/halo offset terms!
@@ -405,7 +406,10 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
   auto emitSetForLeaf = [&](const std::string &leaf) {
     if (isLikelyNonMeshExtent(leaf))
       return;
-    const auto &ev = extents[leaf];
+    auto evIt = extents.find(leaf);
+    if (evIt == extents.end())
+      return;
+    const auto &ev = evIt->second;
     if (ev.isMaxCap)
       return; // Scratch capacity MAX(nel2, nnd2) is NOT a mesh set!
     if (ev.allocCount == 0 && ev.loopCount == 0 && !subsetToParentLeaf.count(leaf) &&

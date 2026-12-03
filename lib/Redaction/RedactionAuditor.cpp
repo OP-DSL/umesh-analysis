@@ -5,6 +5,7 @@
 #include "FUA/Redaction/Redaction.h"
 
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/Verifier.h"
 
@@ -208,26 +209,38 @@ void addForbiddenToken(llvm::StringRef raw, ForbiddenLexicon &lex) {
   }
 }
 
-void collectRecordTypeNames(mlir::Type ty, ForbiddenLexicon &lex,
+void collectRecordTypeNames(mlir::Type rootTy, ForbiddenLexicon &lex,
                             std::unordered_set<const void *> &visited) {
-  if (!ty || !visited.insert(ty.getAsOpaquePointer()).second)
+  if (!rootTy)
     return;
-  if (auto rec = llvm::dyn_cast<fir::RecordType>(ty)) {
-    std::string rn = rec.getName().str();
-    if (rn.find("__fortran_builtins") == std::string::npos) {
-      addForbiddenToken(rn, lex);
-      addForbiddenToken(demangleFlangSymbol(rn), lex);
-      for (const auto &[fname, fty] : rec.getTypeList()) {
-        addForbiddenToken(fname, lex);
-        collectRecordTypeNames(fty, lex, visited);
+  llvm::SmallVector<mlir::Type, 32> worklist;
+  worklist.push_back(rootTy);
+  while (!worklist.empty()) {
+    mlir::Type ty = worklist.pop_back_val();
+    if (!ty || !visited.insert(ty.getAsOpaquePointer()).second)
+      continue;
+    if (auto rec = llvm::dyn_cast<fir::RecordType>(ty)) {
+      std::string rn = rec.getName().str();
+      if (rn.find("__fortran_builtins") == std::string::npos) {
+        addForbiddenToken(rn, lex);
+        addForbiddenToken(demangleFlangSymbol(rn), lex);
+        for (const auto &[fname, fty] : rec.getTypeList()) {
+          addForbiddenToken(fname, lex);
+          if (fty)
+            worklist.push_back(fty);
+        }
       }
+      continue;
     }
-    return;
+    // Push only immediate child types (PreOrder + skip prevents recursive descent).
+    ty.walk<mlir::WalkOrder::PreOrder>([&](mlir::Type sub) -> mlir::WalkResult {
+      if (sub == ty)
+        return mlir::WalkResult::advance();
+      if (sub)
+        worklist.push_back(sub);
+      return mlir::WalkResult::skip();
+    });
   }
-  ty.walk([&](mlir::Type sub) {
-    if (sub != ty)
-      collectRecordTypeNames(sub, lex, visited);
-  });
 }
 
 } // namespace
@@ -432,6 +445,9 @@ exportRedactedDiagnosticBundle(const WholeProgram &wp,
       continue;
 
     mlir::func::FuncOp origFn = fIt->second->funcOp;
+    llvm::PrettyStackTraceFormat traceRepro(
+        "Exporting anonymized reproducer #%zu (%s)", emittedRepros.size() + 1,
+        c.code.c_str());
     mlir::DialectRegistry anonReg;
     registerAllFUADialects(anonReg);
     mlir::MLIRContext isolatedCtx(anonReg);

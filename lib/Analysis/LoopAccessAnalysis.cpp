@@ -198,7 +198,9 @@ public:
   }
 
   void analyzeDoLoopRegion(fir::DoLoopOp doLoop, int loopId,
-                           bool isPrimaryLoop) {
+                           bool isPrimaryLoop, int blockDepth = 0) {
+    if (!doLoop || doLoop.getRegion().empty() || blockDepth > 128)
+      return;
     mlir::Block &body = doLoop.getRegion().front();
 
     // Register loop IV SSA value + iter_args + Flang stack-slot store.
@@ -245,11 +247,14 @@ public:
       detectLoopCarriedScalars(doLoop.getRegion());
 
     // Walk operations in body.
-    analyzeBlockOps(body, loopId);
+    analyzeBlockOps(body, loopId, /*stopBefore=*/nullptr, blockDepth);
   }
 
   void analyzeBlockOps(mlir::Block &block, int currentLoopId,
-                       mlir::Operation *stopBefore = nullptr) {
+                       mlir::Operation *stopBefore = nullptr,
+                       int blockDepth = 0) {
+    if (blockDepth > 128)
+      return;
     for (mlir::Operation &op : block) {
       if (&op == stopBefore)
         break;
@@ -264,13 +269,13 @@ public:
 
       // Nested fir.do_loop
       if (auto nestedLoop = llvm::dyn_cast<fir::DoLoopOp>(&op)) {
-        handleNestedDoLoop(nestedLoop, currentLoopId);
+        handleNestedDoLoop(nestedLoop, currentLoopId, blockDepth + 1);
         continue;
       }
 
       // fir.if (check for guarded reductions / argmin / argmax / early cycle)
       if (auto ifOp = llvm::dyn_cast<fir::IfOp>(&op)) {
-        handleIfOp(ifOp, currentLoopId);
+        handleIfOp(ifOp, currentLoopId, blockDepth + 1);
         continue;
       }
 
@@ -296,7 +301,9 @@ public:
 
       // Whole-array operations inside the loop (e.g. cnfx(1:4, iel) = ..., hlfir.elemental, hlfir.minval)
       if (auto elem = llvm::dyn_cast<hlfir::ElementalOp>(&op)) {
-        analyzeBlockOps(*elem.getBody(), currentLoopId);
+        if (mlir::Block *eb = elem.getBody())
+          analyzeBlockOps(*eb, currentLoopId, /*stopBefore=*/nullptr,
+                          blockDepth + 1);
         continue;
       }
 
@@ -350,7 +357,8 @@ public:
       // Inspect RHS for array reads / elemental / vector subscripts
       inspectWholeArrayRHS(asgn.getRhs(), op);
     } else if (auto elem = llvm::dyn_cast<hlfir::ElementalOp>(op)) {
-      analyzeBlockOps(*elem.getBody(), primaryLoopId_);
+      if (mlir::Block *eb = elem.getBody())
+        analyzeBlockOps(*eb, primaryLoopId_);
     } else if (llvm::isa<hlfir::SumOp, hlfir::MinvalOp, hlfir::MaxvalOp,
                          hlfir::CountOp, hlfir::AnyOp, hlfir::AllOp,
                          hlfir::ProductOp>(op)) {
@@ -410,6 +418,8 @@ private:
       return resolveArrayValue(resolved, depth + 1);
 
     mlir::Value cur = unwrapHLFIRValue(val);
+    if (!cur)
+      return std::nullopt;
     if (cur != val) {
       mlir::Value curResolved = inv_.resolveLocalPointer(cur);
       if (curResolved && curResolved != cur)
@@ -542,10 +552,14 @@ private:
 
   std::vector<ExprPtr> evalDesignateSubscripts(hlfir::DesignateOp des,
                                                int depth = 0) {
+    if (!des || depth > 16)
+      return {};
     // If designating an element of a parent slice designate (e.g. inside hlfir.elemental
     // operating on `elarray(:, imxel(imx))`), substitute element indices into parent's triplet slots!
+    mlir::Value parentVal = unwrapHLFIRValue(des.getMemref());
     if (auto parentDes =
-            unwrapHLFIRValue(des.getMemref()).getDefiningOp<hlfir::DesignateOp>()) {
+            parentVal ? parentVal.getDefiningOp<hlfir::DesignateOp>()
+                      : hlfir::DesignateOp()) {
       if (!parentDes.getIndices().empty() && !parentDes.getComponent().has_value()) {
         std::vector<ExprPtr> parentSubs =
             evalDesignateSubscripts(parentDes, depth + 1);
@@ -625,7 +639,10 @@ private:
     }
   }
 
-  void handleNestedDoLoop(fir::DoLoopOp nestedLoop, int parentLoopId) {
+  void handleNestedDoLoop(fir::DoLoopOp nestedLoop, int parentLoopId,
+                          int blockDepth = 0) {
+    if (!nestedLoop || blockDepth > 128)
+      return;
     int nestedId = ++nextNestedLoopId_;
     ExprPtr lbExpr = evalVal(nestedLoop.getLowerBound());
     ExprPtr ubExpr = evalVal(nestedLoop.getUpperBound());
@@ -665,7 +682,8 @@ private:
     }
 
     auto savedSlotEnv = slotEnv_;
-    analyzeDoLoopRegion(nestedLoop, nestedId, /*isPrimaryLoop=*/false);
+    analyzeDoLoopRegion(nestedLoop, nestedId, /*isPrimaryLoop=*/false,
+                        blockDepth);
     // Keep any loop-carried updates invalidated cleanly after nested loop.
     slotEnv_ = savedSlotEnv;
   }
@@ -723,7 +741,9 @@ private:
     }
   }
 
-  void handleIfOp(fir::IfOp rootIf, int currentLoopId) {
+  void handleIfOp(fir::IfOp rootIf, int currentLoopId, int blockDepth = 0) {
+    if (!rootIf || blockDepth > 128)
+      return;
     // Unwrap linear `if / else if / else if / ... / else` chains iteratively so
     // deeply nested chains use O(1) C++ stack frames and O(1) environment copies.
     auto initialEnv = slotEnv_;
@@ -756,11 +776,13 @@ private:
       // Analyze THEN branch
       slotEnv_ = initialEnv;
       if (!curIf.getThenRegion().empty())
-        analyzeBlockOps(curIf.getThenRegion().front(), currentLoopId);
+        analyzeBlockOps(curIf.getThenRegion().front(), currentLoopId,
+                        /*stopBefore=*/nullptr, blockDepth);
       mergeBranchIntoJoined(slotEnv_);
 
-      // Inspect ELSE region: if it ends with a chained `fir.if` (`else if`),
-      // analyze the condition-setup ops before it and advance iteratively!
+      // Inspect ELSE region: if it ends with a chained `fir.if` (`else if`)
+      // followed only by cleanup/terminator ops (e.g. `hlfir.end_associate`,
+      // `hlfir.destroy`, `fir.freemem`, `fir.result`), advance iteratively!
       if (curIf.getElseRegion().empty()) {
         hasFinalElse = false;
         curIf = nullptr;
@@ -771,8 +793,17 @@ private:
       fir::IfOp nextChainIf = nullptr;
       for (mlir::Operation &eop : elseBlk) {
         if (auto innerIf = llvm::dyn_cast<fir::IfOp>(&eop)) {
-          mlir::Operation *next = eop.getNextNode();
-          if (!next || next == elseBlk.getTerminator()) {
+          bool onlyTrailingCleanup = true;
+          for (mlir::Operation *after = eop.getNextNode(); after;
+               after = after->getNextNode()) {
+            if (after == elseBlk.getTerminator() ||
+                llvm::isa<hlfir::EndAssociateOp, hlfir::DestroyOp,
+                          fir::FreeMemOp>(after))
+              continue;
+            onlyTrailingCleanup = false;
+            break;
+          }
+          if (onlyTrailingCleanup) {
             nextChainIf = innerIf;
             break;
           }
@@ -781,11 +812,13 @@ private:
 
       slotEnv_ = initialEnv;
       if (nextChainIf) {
-        analyzeBlockOps(elseBlk, currentLoopId, nextChainIf.getOperation());
+        analyzeBlockOps(elseBlk, currentLoopId, nextChainIf.getOperation(),
+                        blockDepth);
         curIf = nextChainIf;
       } else {
         hasFinalElse = true;
-        analyzeBlockOps(elseBlk, currentLoopId);
+        analyzeBlockOps(elseBlk, currentLoopId, /*stopBefore=*/nullptr,
+                        blockDepth);
         mergeBranchIntoJoined(slotEnv_);
         curIf = nullptr;
       }
@@ -811,6 +844,8 @@ private:
     bool lhsMatchesBest = false;
 
     auto extractMemref = [](mlir::Value v) -> mlir::Value {
+      if (!v)
+        return nullptr;
       if (auto ld = v.getDefiningOp<fir::LoadOp>())
         return ld.getMemref();
       return nullptr;
@@ -961,15 +996,18 @@ private:
 
   mlir::op2map::AccessMode detectArrayWriteMode(hlfir::DesignateOp lhsDes,
                                                 mlir::Value rhsVal) {
+    if (!lhsDes || !rhsVal)
+      return mlir::op2map::AccessMode::write;
     if (auto it = guardedArrayMinMax_.find(lhsDes.getOperation());
         it != guardedArrayMinMax_.end())
       return it->second;
 
     // Check if rhsVal is an associative update referencing a load of the SAME designate!
     mlir::Operation *def = rhsVal.getDefiningOp();
-    while (def) {
+    int guard = 0;
+    while (def && guard++ < 32) {
       if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
-        def = nr.getVal().getDefiningOp();
+        def = nr.getVal() ? nr.getVal().getDefiningOp() : nullptr;
       else
         break;
     }
@@ -977,13 +1015,16 @@ private:
       return mlir::op2map::AccessMode::write;
 
     auto isSameElemLoad = [&](mlir::Value v) -> bool {
-      while (v) {
+      int g = 0;
+      while (v && g++ < 32) {
         if (auto nr = v.getDefiningOp<hlfir::NoReassocOp>()) {
           v = nr.getVal();
           continue;
         }
         break;
       }
+      if (!v)
+        return false;
       if (auto ld = v.getDefiningOp<fir::LoadOp>()) {
         if (auto rDes = ld.getMemref().getDefiningOp<hlfir::DesignateOp>())
           return sameDesignate(lhsDes, rDes);
@@ -1047,6 +1088,8 @@ private:
 
   void handleScalarOrArrayWrite(mlir::Value lhs, mlir::Value rhs,
                                 mlir::Operation *op) {
+    if (!lhs)
+      return;
     if (auto des = lhs.getDefiningOp<hlfir::DesignateOp>()) {
       if (!des.getIndices().empty()) {
         auto mode = detectArrayWriteMode(des, rhs);
@@ -1122,10 +1165,13 @@ private:
 
   std::optional<mlir::op2map::AccessMode>
   detectScalarReductionMode(mlir::Value slot, mlir::Value rhsVal) const {
+    if (!slot || !rhsVal)
+      return std::nullopt;
     mlir::Operation *def = rhsVal.getDefiningOp();
-    while (def) {
+    int guard = 0;
+    while (def && guard++ < 32) {
       if (auto nr = llvm::dyn_cast<hlfir::NoReassocOp>(def))
-        def = nr.getVal().getDefiningOp();
+        def = nr.getVal() ? nr.getVal().getDefiningOp() : nullptr;
       else
         break;
     }
@@ -1133,6 +1179,8 @@ private:
       return std::nullopt;
 
     auto isLoadOfSlot = [&](mlir::Value v) -> bool {
+      if (!v)
+        return false;
       if (auto ld = v.getDefiningOp<fir::LoadOp>())
         return ld.getMemref() == slot;
       return false;
@@ -1194,6 +1242,8 @@ private:
   }
 
   static bool isSameSlotLoad(mlir::Value v, mlir::Value slot) {
+    if (!v || !slot)
+      return false;
     if (auto ld = v.getDefiningOp<fir::LoadOp>())
       return ld.getMemref() == slot;
     return false;
@@ -1619,6 +1669,8 @@ private:
           if (eff.paramIdx >= 0 &&
               static_cast<size_t>(eff.paramIdx) < args.size()) {
             mlir::Value actual = unwrapHLFIRValue(args[eff.paramIdx]);
+            if (!actual)
+              continue;
             if (eff.isIndirectViaParam && eff.indexParamIdx >= 0 &&
                 static_cast<size_t>(eff.indexParamIdx) < args.size()) {
               // Hidden indirect access inside callee! E.g. eos_param(:, imat(ii))!
@@ -1626,7 +1678,9 @@ private:
               mlir::Value idxActual = unwrapHLFIRValue(args[eff.indexParamIdx]);
               ExprPtr idxExpr;
               // Fortran passes array elements like `imat(ii)` by reference (hlfir.designate result).
-              if (auto idxDes = idxActual.getDefiningOp<hlfir::DesignateOp>();
+              if (auto idxDes =
+                      idxActual ? idxActual.getDefiningOp<hlfir::DesignateOp>()
+                                : hlfir::DesignateOp();
                   idxDes && !idxDes.getIndices().empty()) {
                 if (auto mapBase = resolveDesignateBase(idxDes)) {
                   idxExpr = SymbolicExpr::makeArrayRead(
@@ -1687,6 +1741,8 @@ private:
   void recordWholeArrayTarget(mlir::Value val, mlir::op2map::AccessMode mode,
                               mlir::Operation *op) {
     mlir::Value cur = unwrapHLFIRValue(val);
+    if (!cur)
+      return;
     if (auto des = cur.getDefiningOp<hlfir::DesignateOp>()) {
       if (auto base = resolveDesignateBase(des)) {
         AnalyzedAccess acc;
@@ -1715,12 +1771,17 @@ private:
   }
 
   void inspectWholeArrayRHS(mlir::Value rhs, mlir::Operation *anchor) {
+    if (!rhs)
+      return;
     mlir::Operation *def = rhs.getDefiningOp();
     if (!def)
       return;
     if (auto elem = llvm::dyn_cast<hlfir::ElementalOp>(def)) {
       // Inside hlfir.elemental, block args are the implicit element-wise loop IVs!
-      mlir::Block &b = *elem.getBody();
+      mlir::Block *bPtr = elem.getBody();
+      if (!bPtr)
+        return;
+      mlir::Block &b = *bPtr;
       int ivNum = 0;
       for (mlir::BlockArgument barg : b.getArguments()) {
         int lid = (ivNum == static_cast<int>(b.getNumArguments()) - 1)
@@ -1781,6 +1842,8 @@ private:
 
 // Check if an outer small fixed-arity loop (e.g. DO jj=1,4) wraps a single large inner loop (DO kk=1,nel).
 fir::DoLoopOp findInvertedMeshInnerLoop(fir::DoLoopOp outer) {
+  if (!outer || outer.getRegion().empty())
+    return nullptr;
   auto lbC = tryEvalConstInt(outer.getLowerBound());
   auto ubC = tryEvalConstInt(outer.getUpperBound());
   if (!lbC || !ubC || (*ubC - *lbC + 1) > kMaxSmallFixedArity || *ubC < *lbC)
@@ -1855,9 +1918,16 @@ AnalyzedLoop analyzeCFGLoop(const CFGNaturalLoop &nl,
           if (auto des = ld.getMemref().getDefiningOp<hlfir::DesignateOp>()) {
             if (des.getIndices().size() == 1) {
               mlir::Value idx = des.getIndices().front();
-              while (auto conv = idx.getDefiningOp<fir::ConvertOp>())
-                idx = conv.getValue();
-              if (auto idxLd = idx.getDefiningOp<fir::LoadOp>()) {
+              int guard = 0;
+              while (idx && guard++ < 16) {
+                if (auto conv = idx.getDefiningOp<fir::ConvertOp>()) {
+                  idx = conv.getValue();
+                  continue;
+                }
+                break;
+              }
+              if (auto idxLd = idx ? idx.getDefiningOp<fir::LoadOp>()
+                                   : fir::LoadOp()) {
                 if (idxLd.getMemref() == asgn.getLhs()) {
                   isLinkedList = true;
                   if (const auto *var = inv.lookupVar(des.getMemref()))
@@ -2155,7 +2225,7 @@ analyzeFunctionLoops(const FunctionInventory &inv,
       auto outerIV = SymbolicExpr::makeLoopIV(999, "outer_k",
                                               /*isFixedSmall=*/true, oLb, oUb);
       analyzer.bindIV(dl.getInductionVar(), outerIV);
-      if (!dl.getRegionIterArgs().empty()) {
+      if (!dl.getRegionIterArgs().empty() && !dl.getRegion().empty()) {
         mlir::Value oIter = dl.getRegionIterArgs().front();
         analyzer.bindIV(oIter, outerIV);
         for (mlir::Operation &op : dl.getRegion().front()) {

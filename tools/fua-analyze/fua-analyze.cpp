@@ -13,6 +13,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Verifier.h"
@@ -136,6 +137,7 @@ int main(int argc, char **argv) {
 
   std::optional<fua::WholeProgram> wpHolder;
   if (!manifestFile.empty()) {
+    llvm::PrettyStackTraceString traceLoad("Phase: Loading manifest and HLFIR units");
     logPhase("Loading manifest and HLFIR units...");
     auto mOrErr = fua::loadProjectManifest(manifestFile);
     if (!mOrErr) {
@@ -149,6 +151,7 @@ int main(int argc, char **argv) {
     }
     wpHolder = std::move(*wpOrErr);
   } else if (!inputFile.empty()) {
+    llvm::PrettyStackTraceString traceLoad("Phase: Loading single HLFIR/MLIR input");
     logPhase("Loading single HLFIR/MLIR input...");
     auto wpOrErr = fua::loadSingleFileProgram(inputFile, context);
     if (!wpOrErr) {
@@ -165,11 +168,22 @@ int main(int argc, char **argv) {
   logPhase("Loaded " + std::to_string(wp.units.size()) + " unit(s), " +
            std::to_string(wp.funcBySymbol.size()) +
            " function(s); running whole-program loop analysis...");
-  auto wpRes = fua::runWholeProgramLoopAnalysis(wp, hints, strictConsoleIO);
+  fua::WholeProgramAnalysisResult wpRes;
+  {
+    llvm::PrettyStackTraceString traceWP("Phase: Whole-program loop analysis");
+    wpRes = fua::runWholeProgramLoopAnalysis(wp, hints, strictConsoleIO);
+  }
   logPhase("Running mesh discovery...");
-  fua::MeshModel model = fua::runMeshDiscovery(wp, wpRes, hints);
+  fua::MeshModel model;
+  {
+    llvm::PrettyStackTraceString traceMesh("Phase: Mesh discovery");
+    model = fua::runMeshDiscovery(wp, wpRes, hints);
+  }
   logPhase("Running off-loop audit...");
-  fua::runOffLoopAudit(wp, wpRes, hints, model);
+  {
+    llvm::PrettyStackTraceString traceOffLoop("Phase: Off-loop audit");
+    fua::runOffLoopAudit(wp, wpRes, hints, model);
+  }
   logPhase("Emitting requested outputs...");
 
   std::filesystem::path outPath(outDir.getValue());
@@ -214,6 +228,7 @@ int main(int argc, char **argv) {
   }
 
   if (emitOP2Map) {
+    llvm::PrettyStackTraceString traceOP2("Phase: Emitting op2map MLIR");
     auto op2Mod = fua::buildOP2MapModule(model, context);
     if (mlir::failed(mlir::verify(*op2Mod))) {
       llvm::errs() << "error: raised op2map MLIR module failed verification!\n";
@@ -250,6 +265,7 @@ int main(int argc, char **argv) {
   }
 
   if (emitLLMDiagnostics) {
+    llvm::PrettyStackTraceString traceLLM("Phase: Exporting redacted LLM diagnostic bundle");
     fua::RedactedBundleOptions ropts;
     ropts.maxReproducers = maxReproducers;
     ropts.verifyRedaction = verifyRedaction;

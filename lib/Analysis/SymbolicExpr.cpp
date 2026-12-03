@@ -4,9 +4,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 
 namespace fua {
+
+namespace {
+
+inline bool wouldExceedComplexity(int depth, int size) {
+  return depth > SymbolicExpr::kMaxTreeDepth ||
+         size > SymbolicExpr::kMaxTreeSize;
+}
+
+inline int safeDepth(const ExprPtr &e) { return e ? e->treeDepth : 0; }
+inline int safeSize(const ExprPtr &e) { return e ? e->treeSize : 0; }
+
+} // namespace
 
 ExprPtr SymbolicExpr::makeConst(int64_t v) {
   auto e = std::make_shared<SymbolicExpr>();
@@ -41,29 +54,59 @@ ExprPtr SymbolicExpr::makeAffine(int64_t scale, ExprPtr base, int64_t offset) {
     return makeConst(offset);
   if (scale == 0)
     return makeConst(offset);
-  if (base->kind == ExprKind::ConstInt)
-    return makeConst(scale * base->constVal + offset);
+  if (base->kind == ExprKind::ConstInt) {
+    __int128 prod = static_cast<__int128>(scale) * base->constVal + offset;
+    if (prod < std::numeric_limits<int64_t>::min() ||
+        prod > std::numeric_limits<int64_t>::max())
+      return makeUnknown("const_overflow");
+    return makeConst(static_cast<int64_t>(prod));
+  }
   if (base->kind == ExprKind::Affine) {
-    return makeAffine(scale * base->affineScale, base->affineBase,
-                      scale * base->affineOffset + offset);
+    __int128 newScale = static_cast<__int128>(scale) * base->affineScale;
+    __int128 newOff =
+        static_cast<__int128>(scale) * base->affineOffset + offset;
+    if (newScale < std::numeric_limits<int64_t>::min() ||
+        newScale > std::numeric_limits<int64_t>::max() ||
+        newOff < std::numeric_limits<int64_t>::min() ||
+        newOff > std::numeric_limits<int64_t>::max())
+      return makeUnknown("affine_overflow");
+    return makeAffine(static_cast<int64_t>(newScale), base->affineBase,
+                      static_cast<int64_t>(newOff));
   }
   if (scale == 1 && offset == 0)
     return base;
+  int d = 1 + base->treeDepth;
+  int sz = 1 + base->treeSize;
+  if (wouldExceedComplexity(d, sz))
+    return makeUnknown("expr_complexity_limit");
   auto e = std::make_shared<SymbolicExpr>();
   e->kind = ExprKind::Affine;
   e->affineScale = scale;
   e->affineBase = std::move(base);
   e->affineOffset = offset;
+  e->treeDepth = d;
+  e->treeSize = sz;
   return e;
 }
 
 ExprPtr SymbolicExpr::makeArrayRead(std::string arrayKey, std::string arrayName,
                                     std::vector<ExprPtr> subs) {
+  int maxSubDepth = 0;
+  int totalSize = 1;
+  for (const auto &s : subs) {
+    maxSubDepth = std::max(maxSubDepth, safeDepth(s));
+    totalSize += safeSize(s);
+  }
+  int d = 1 + maxSubDepth;
+  if (wouldExceedComplexity(d, totalSize))
+    return makeUnknown("expr_complexity_limit");
   auto e = std::make_shared<SymbolicExpr>();
   e->kind = ExprKind::ArrayRead;
   e->canonicalKey = std::move(arrayKey);
   e->name = std::move(arrayName);
   e->subscripts = std::move(subs);
+  e->treeDepth = d;
+  e->treeSize = totalSize;
   return e;
 }
 
@@ -76,19 +119,36 @@ ExprPtr SymbolicExpr::makeBinary(BinaryOp op, ExprPtr lhs, ExprPtr rhs) {
     return mul(lhs, rhs);
   if (op == BinaryOp::Neg)
     return neg(lhs);
-  if (op == BinaryOp::Abs && lhs && lhs->kind == ExprKind::ConstInt)
+  if (op == BinaryOp::Abs && lhs && lhs->kind == ExprKind::ConstInt) {
+    if (lhs->constVal == std::numeric_limits<int64_t>::min())
+      return makeUnknown("abs_overflow");
     return makeConst(std::abs(lhs->constVal));
+  }
   if (op == BinaryOp::Mod && lhs && rhs && lhs->kind == ExprKind::ConstInt &&
-      rhs->kind == ExprKind::ConstInt && rhs->constVal != 0)
+      rhs->kind == ExprKind::ConstInt && rhs->constVal != 0) {
+    if (lhs->constVal == std::numeric_limits<int64_t>::min() &&
+        rhs->constVal == -1)
+      return makeConst(0);
     return makeConst(lhs->constVal % rhs->constVal);
+  }
   if (op == BinaryOp::Div && lhs && rhs && lhs->kind == ExprKind::ConstInt &&
-      rhs->kind == ExprKind::ConstInt && rhs->constVal != 0)
+      rhs->kind == ExprKind::ConstInt && rhs->constVal != 0) {
+    if (lhs->constVal == std::numeric_limits<int64_t>::min() &&
+        rhs->constVal == -1)
+      return makeUnknown("div_overflow");
     return makeConst(lhs->constVal / rhs->constVal);
+  }
+  int d = 1 + std::max(safeDepth(lhs), safeDepth(rhs));
+  int sz = 1 + safeSize(lhs) + safeSize(rhs);
+  if (wouldExceedComplexity(d, sz))
+    return makeUnknown("expr_complexity_limit");
   auto e = std::make_shared<SymbolicExpr>();
   e->kind = ExprKind::Binary;
   e->binOp = op;
   e->lhs = std::move(lhs);
   e->rhs = std::move(rhs);
+  e->treeDepth = d;
+  e->treeSize = sz;
   return e;
 }
 
@@ -102,59 +162,98 @@ ExprPtr SymbolicExpr::makeUnknown(std::string opFingerprint) {
 ExprPtr SymbolicExpr::add(ExprPtr a, ExprPtr b) {
   if (!a || !b)
     return makeUnknown("add_null");
-  if (a->kind == ExprKind::ConstInt && b->kind == ExprKind::ConstInt)
-    return makeConst(a->constVal + b->constVal);
+  if (a->kind == ExprKind::ConstInt && b->kind == ExprKind::ConstInt) {
+    __int128 sum = static_cast<__int128>(a->constVal) + b->constVal;
+    if (sum < std::numeric_limits<int64_t>::min() ||
+        sum > std::numeric_limits<int64_t>::max())
+      return makeUnknown("add_overflow");
+    return makeConst(static_cast<int64_t>(sum));
+  }
   if (a->kind == ExprKind::ConstInt)
     return makeAffine(1, b, a->constVal);
   if (b->kind == ExprKind::ConstInt)
     return makeAffine(1, a, b->constVal);
+  int d = 1 + std::max(a->treeDepth, b->treeDepth);
+  int sz = 1 + a->treeSize + b->treeSize;
+  if (wouldExceedComplexity(d, sz))
+    return makeUnknown("expr_complexity_limit");
   auto e = std::make_shared<SymbolicExpr>();
   e->kind = ExprKind::Binary;
   e->binOp = BinaryOp::Add;
   e->lhs = std::move(a);
   e->rhs = std::move(b);
+  e->treeDepth = d;
+  e->treeSize = sz;
   return e;
 }
 
 ExprPtr SymbolicExpr::sub(ExprPtr a, ExprPtr b) {
   if (!a || !b)
     return makeUnknown("sub_null");
-  if (a->kind == ExprKind::ConstInt && b->kind == ExprKind::ConstInt)
-    return makeConst(a->constVal - b->constVal);
-  if (b->kind == ExprKind::ConstInt)
+  if (a->kind == ExprKind::ConstInt && b->kind == ExprKind::ConstInt) {
+    __int128 diff = static_cast<__int128>(a->constVal) - b->constVal;
+    if (diff < std::numeric_limits<int64_t>::min() ||
+        diff > std::numeric_limits<int64_t>::max())
+      return makeUnknown("sub_overflow");
+    return makeConst(static_cast<int64_t>(diff));
+  }
+  if (b->kind == ExprKind::ConstInt) {
+    if (b->constVal == std::numeric_limits<int64_t>::min())
+      return makeUnknown("sub_overflow");
     return makeAffine(1, a, -b->constVal);
+  }
   if (a->kind == ExprKind::ConstInt)
     return makeAffine(-1, b, a->constVal);
+  int d = 1 + std::max(a->treeDepth, b->treeDepth);
+  int sz = 1 + a->treeSize + b->treeSize;
+  if (wouldExceedComplexity(d, sz))
+    return makeUnknown("expr_complexity_limit");
   auto e = std::make_shared<SymbolicExpr>();
   e->kind = ExprKind::Binary;
   e->binOp = BinaryOp::Sub;
   e->lhs = std::move(a);
   e->rhs = std::move(b);
+  e->treeDepth = d;
+  e->treeSize = sz;
   return e;
 }
 
 ExprPtr SymbolicExpr::mul(ExprPtr a, ExprPtr b) {
   if (!a || !b)
     return makeUnknown("mul_null");
-  if (a->kind == ExprKind::ConstInt && b->kind == ExprKind::ConstInt)
-    return makeConst(a->constVal * b->constVal);
+  if (a->kind == ExprKind::ConstInt && b->kind == ExprKind::ConstInt) {
+    __int128 prod = static_cast<__int128>(a->constVal) * b->constVal;
+    if (prod < std::numeric_limits<int64_t>::min() ||
+        prod > std::numeric_limits<int64_t>::max())
+      return makeUnknown("mul_overflow");
+    return makeConst(static_cast<int64_t>(prod));
+  }
   if (a->kind == ExprKind::ConstInt)
     return makeAffine(a->constVal, b, 0);
   if (b->kind == ExprKind::ConstInt)
     return makeAffine(b->constVal, a, 0);
+  int d = 1 + std::max(a->treeDepth, b->treeDepth);
+  int sz = 1 + a->treeSize + b->treeSize;
+  if (wouldExceedComplexity(d, sz))
+    return makeUnknown("expr_complexity_limit");
   auto e = std::make_shared<SymbolicExpr>();
   e->kind = ExprKind::Binary;
   e->binOp = BinaryOp::Mul;
   e->lhs = std::move(a);
   e->rhs = std::move(b);
+  e->treeDepth = d;
+  e->treeSize = sz;
   return e;
 }
 
 ExprPtr SymbolicExpr::neg(ExprPtr a) {
   if (!a)
     return makeUnknown("neg_null");
-  if (a->kind == ExprKind::ConstInt)
+  if (a->kind == ExprKind::ConstInt) {
+    if (a->constVal == std::numeric_limits<int64_t>::min())
+      return makeUnknown("neg_overflow");
     return makeConst(-a->constVal);
+  }
   return makeAffine(-1, a, 0);
 }
 
@@ -170,18 +269,20 @@ std::string SymbolicExpr::toString() const {
   case ExprKind::LoopIV:
     os << name;
     break;
-  case ExprKind::Affine:
+  case ExprKind::Affine: {
+    std::string baseStr = affineBase ? affineBase->toString() : "?";
     if (affineScale == -1)
-      os << "-" << affineBase->toString();
+      os << "-" << baseStr;
     else if (affineScale != 1)
-      os << affineScale << "*" << affineBase->toString();
+      os << affineScale << "*" << baseStr;
     else
-      os << affineBase->toString();
+      os << baseStr;
     if (affineOffset > 0)
       os << "+" << affineOffset;
     else if (affineOffset < 0)
       os << affineOffset;
     break;
+  }
   case ExprKind::ArrayRead:
     os << (name.empty() ? canonicalKey : name) << "(";
     for (size_t i = 0; i < subscripts.size(); ++i) {
