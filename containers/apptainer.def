@@ -15,13 +15,17 @@ From: ubuntu:24.04
     Or pull directly from GitHub Container Registry (no build needed):
       apptainer pull umesh-analysis.sif docker://ghcr.io/op-dsl/umesh-analysis:latest
 
-    Run on an air-gapped HPC cluster (read-only source mount):
-      apptainer exec --bind /path/to/fortran_src:/work/src:ro,/path/to/out:/work/out \
+    Run on an air-gapped HPC cluster (read-only source mount, isolated env):
+      apptainer exec --cleanenv --containall \
+        --bind /path/to/fortran_src:/work/src:ro,/path/to/out:/work/out \
         umesh-analysis.sif fua-extract scan /work/src --out-dir /work/out/extract --project-name App
-      apptainer exec --bind /path/to/out:/work/out \
+      apptainer exec --cleanenv --containall \
+        --bind /path/to/out:/work/out \
         umesh-analysis.sif fua-analyze --manifest /work/out/extract/project.fua.json \
         --out-dir /work/out/report --emit-reports --emit-op2map --emit-umesh \
         --emit-llm-diagnostics --verify-redaction
+
+    Full guide: docs/APPTAINER.md
 
 %files
     . /opt/src/umesh-analysis

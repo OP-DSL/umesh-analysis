@@ -29,17 +29,20 @@ docker run --rm \
 ```
 
 ### Apptainer / Singularity (HPC Clusters — No Root Required)
+
+For the full Apptainer/Singularity guide — including `--cleanenv`/`--containall` isolation, preprocessor/exclude flags, air-gapped `.sif` transfer, Slurm batch scripts, and HPC troubleshooting — see **[docs/APPTAINER.md](APPTAINER.md)**.
+
 ```bash
 # Pull once on a login node or build host (creates a single portable .sif file):
 apptainer pull umesh-analysis.sif docker://ghcr.io/op-dsl/umesh-analysis:latest
 
 # Copy umesh-analysis.sif onto any air-gapped cluster and run read-only:
-apptainer exec \
+apptainer exec --cleanenv --containall \
   --bind /path/to/fortran_src:/work/src:ro,/path/to/output:/work/out \
   umesh-analysis.sif \
   fua-extract scan /work/src --out-dir /work/out/extract --project-name MyApp
 
-apptainer exec \
+apptainer exec --cleanenv --containall \
   --bind /path/to/output:/work/out \
   umesh-analysis.sif \
   fua-analyze --manifest /work/out/extract/project.fua.json \

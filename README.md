@@ -9,7 +9,7 @@ Whole-program static analyzer and MLIR dialect suite for mapping large Fortran 9
 
 ## Quick Start (No Pre-Installed LLVM Required)
 
-Pick the setup workflow for your environment (see [docs/INSTALL.md](docs/INSTALL.md) for full details, HPC non-root Conda setup, and air-gapped offline bundles):
+Pick the setup workflow for your environment (see [docs/INSTALL.md](docs/INSTALL.md) for all dependency workflows and [docs/APPTAINER.md](docs/APPTAINER.md) for the complete Apptainer / Singularity HPC & air-gapped guide):
 
 | Environment | Recommended Workflow | Time |
 |---|---|---|
