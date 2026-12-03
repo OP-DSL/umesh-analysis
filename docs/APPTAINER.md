@@ -173,6 +173,7 @@ Optional flags:
 - **`--relax-permutation-maps`**: Also lowers single-permutation `op2_near_miss` loops (e.g. `iel = ielsort(ii)`) into `raised_loops.umesh.mlir`.
 - **`--strict-console-io`**: By default, console `print`/`write(*, ...)`/`write(6, ...)`/`write(0, ...)` and internal string `write(buf, ...)` inside loops emit a non-blocking `W_CONSOLE_IO_IN_LOOP` warning while keeping the loop `op2_conformant` (file I/O and `read` remain `E_IO_IN_LOOP`). Pass `--strict-console-io` to treat console writes as hard `non_op2` errors.
 - **`--max-reproducers N`**: Cap the number of anonymized `.anon.mlir` reproducers emitted (default: `15`).
+- **`-v` / `--verbose`**: Print phase progress and timings to stderr during analysis.
 
 ---
 

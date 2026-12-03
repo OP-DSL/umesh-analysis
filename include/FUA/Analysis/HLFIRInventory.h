@@ -3,6 +3,7 @@
 #ifndef FUA_ANALYSIS_HLFIRINVENTORY_H
 #define FUA_ANALYSIS_HLFIRINVENTORY_H
 
+#include "FUA/Analysis/IRWalk.h"
 #include "FUA/Analysis/SymbolicExpr.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"

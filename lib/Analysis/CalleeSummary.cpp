@@ -110,7 +110,7 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
 
   {
     mlir::func::FuncOp preFn = inv.funcOp;
-    preFn.walk([&](mlir::Operation *op) {
+    walkOpsIterative(preFn.getOperation(), [&](mlir::Operation *op) {
       mlir::Value lhs, rhs;
       if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(op)) {
         lhs = asgn.getLhs();
@@ -173,7 +173,7 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
   };
 
   mlir::func::FuncOp fn = inv.funcOp;
-  fn.walk([&](mlir::Operation *op) {
+  walkOpsIterative(fn.getOperation(), [&](mlir::Operation *op) {
     if (auto ld = llvm::dyn_cast<fir::LoadOp>(op)) {
       if (auto des = ld.getMemref().getDefiningOp<hlfir::DesignateOp>()) {
         inspectDesignate(des, mlir::op2map::AccessMode::read);

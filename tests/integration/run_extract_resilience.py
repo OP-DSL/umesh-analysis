@@ -551,6 +551,80 @@ def main() -> int:
             "real in-tree headers were used (no empty stubs generated for them)",
         )
 
+        # Verify deeply nested `if / else if / ...` chains (600 nested fir.if regions)
+        # do not overflow the stack in fua-analyze (iterative walker + iterative handleIfOp).
+        deep_src = tmp / "deep_src"
+        deep_ext = tmp / "deep_extract"
+        deep_rep = tmp / "deep_report"
+        deep_src.mkdir(parents=True)
+        deep_lines = [
+            "subroutine deep_bc_dispatch(nel, bc_id, phi)",
+            "  implicit none",
+            "  integer, intent(in) :: nel, bc_id(nel)",
+            "  real(8), intent(inout) :: phi(nel)",
+            "  integer :: i",
+            "  do i = 1, nel",
+            "    if (bc_id(i) == 1) then",
+            "      phi(i) = 1.0d0",
+        ]
+        for k in range(2, 601):
+            deep_lines.append(f"    else if (bc_id(i) == {k}) then")
+            deep_lines.append(f"      phi(i) = {k}.0d0")
+        deep_lines += [
+            "    else",
+            "      phi(i) = 0.0d0",
+            "    end if",
+            "  end do",
+            "end subroutine deep_bc_dispatch",
+            "",
+        ]
+        (deep_src / "deep_bc.f90").write_text("\n".join(deep_lines), encoding="utf-8")
+        deep_ext_cmd = [
+            sys.executable,
+            args.fua_extract,
+            "scan",
+            str(deep_src),
+            "--out-dir",
+            str(deep_ext),
+            "--fua-opt",
+            args.fua_opt,
+        ]
+        if args.flang_root:
+            deep_ext_cmd += ["--flang-root", args.flang_root]
+        p_dext = subprocess.run(deep_ext_cmd, capture_output=True, text=True, timeout=60)
+        assert_true(
+            p_dext.returncode == 0,
+            f"deep 600-branch else-if extracted cleanly (rc={p_dext.returncode})",
+        )
+        p_dana = subprocess.run(
+            [
+                args.fua_analyze,
+                "--manifest",
+                str(deep_ext / "project.fua.json"),
+                "--out-dir",
+                str(deep_rep),
+                "-v",
+                "--emit-reports",
+                "--emit-op2map",
+                "--emit-umesh",
+                "--emit-llm-diagnostics",
+                "--verify-redaction",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert_true(
+            p_dana.returncode == 0 and "[fua-analyze " in p_dana.stderr,
+            f"fua-analyze handled 600-deep nested fir.if without stack overflow (rc={p_dana.returncode})\nSTDERR:\n{p_dana.stderr}",
+        )
+        deep_map = json.loads((deep_rep / "codebase_map.json").read_text(encoding="utf-8"))
+        assert_true(
+            len(deep_map["loops"]) == 1
+            and deep_map["loops"][0]["classification"] == "op2_conformant",
+            "600-branch else-if mesh loop classified op2_conformant",
+        )
+
     print("FUA-EXTRACT RESILIENCE TEST PASSED!")
     return 0
 

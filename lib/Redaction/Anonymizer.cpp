@@ -100,7 +100,7 @@ public:
     }
 
     // Also catch any referenced external symbols inside ops not declared at top level.
-    mod.walk([&](mlir::Operation *op) {
+    walkOpsIterative(mod.getOperation(), [&](mlir::Operation *op) {
       if (auto call = llvm::dyn_cast<fir::CallOp>(op)) {
         if (auto sym = call.getCalleeAttr()) {
           std::string s = sym.getRootReference().str();
@@ -169,7 +169,7 @@ public:
         unsafeToDropFields_.insert(ti.derivedTypeName);
     };
 
-    mod.walk([&](mlir::Operation *op) {
+    walkOpsIterative(mod.getOperation(), [&](mlir::Operation *op) {
       if (auto des = llvm::dyn_cast<hlfir::DesignateOp>(op)) {
         if (auto comp = des.getComponent()) {
           auto memTyInfo = inspectFortranType(des.getMemref().getType());
@@ -225,16 +225,19 @@ public:
       }
     });
 
-    // Apply deep type & symbol-ref replacement across the entire module!
-    replacer.recursivelyReplaceElementsIn(mod, /*replaceAttrs=*/true,
-                                          /*replaceLocs=*/false,
-                                          /*replaceTypes=*/true);
+    // Apply deep type & symbol-ref replacement across the entire module iteratively
+    // (avoids MLIR's recursive AttrTypeReplacer::recursivelyReplaceElementsIn walk).
+    walkOpsIterative(mod.getOperation(), [&](mlir::Operation *op) {
+      replacer.replaceElementsIn(op, /*replaceAttrs=*/true,
+                                 /*replaceLocs=*/false,
+                                 /*replaceTypes=*/true);
+    });
 
     // 4. Rename op-level names, locations, attributes, string globals, and numeric constants.
     size_t lineCounter = 1;
     mod->setLoc(mlir::FileLineColLoc::get(ctx_, "unit_0001", 0, 0));
 
-    mod.walk([&](mlir::Operation *op) {
+    walkOpsIterative(mod.getOperation(), [&](mlir::Operation *op) {
       if (op == mod.getOperation())
         return;
 
@@ -499,7 +502,7 @@ extractMinimalAnonymizedReproducer(mlir::func::FuncOp targetFn,
   std::unordered_map<std::string, mlir::FunctionType> callSigHints;
   std::unordered_map<std::string, mlir::Type> globalTyHints;
 
-  targetFn.walk([&](mlir::Operation *op) {
+  walkOpsIterative(targetFn.getOperation(), [&](mlir::Operation *op) {
     if (auto call = llvm::dyn_cast<fir::CallOp>(op)) {
       if (auto sym = call.getCalleeAttr()) {
         std::string s = sym.getRootReference().str();

@@ -56,7 +56,7 @@ std::unordered_set<std::string> detectMaxCapacityExtents(const WholeProgram &wp)
   std::unordered_set<std::string> maxExtents;
   for (const auto &[sym, inv] : wp.funcBySymbol) {
     mlir::func::FuncOp fn = inv->funcOp;
-    fn.walk([&](hlfir::AssignOp asgn) {
+    walkOpsIterative<hlfir::AssignOp>(fn.getOperation(), [&](hlfir::AssignOp asgn) {
       if (auto mx = asgn.getRhs().getDefiningOp<mlir::arith::MaxSIOp>()) {
         if (auto des = asgn.getLhs().getDefiningOp<hlfir::DesignateOp>()) {
           if (des.getComponent().has_value())

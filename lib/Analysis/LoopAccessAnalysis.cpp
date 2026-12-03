@@ -76,38 +76,6 @@ void addIssueUnique(std::vector<DiagnosticItem> &issues,
   issues.push_back(std::move(item));
 }
 
-bool isReadBeforeWriteInRegion(mlir::Value slot, mlir::Region &region,
-                               mlir::Operation *&firstReadOp,
-                               mlir::Operation *&firstWriteOp) {
-  firstReadOp = nullptr;
-  firstWriteOp = nullptr;
-  bool seenWrite = false;
-  bool readBeforeWrite = false;
-  region.walk([&](mlir::Operation *op) {
-    if (auto ld = llvm::dyn_cast<fir::LoadOp>(op)) {
-      if (ld.getMemref() == slot) {
-        if (!firstReadOp)
-          firstReadOp = op;
-        if (!seenWrite)
-          readBeforeWrite = true;
-      }
-    } else if (auto st = llvm::dyn_cast<fir::StoreOp>(op)) {
-      if (st.getMemref() == slot) {
-        if (!firstWriteOp)
-          firstWriteOp = op;
-        seenWrite = true;
-      }
-    } else if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(op)) {
-      if (asgn.getLhs() == slot) {
-        if (!firstWriteOp)
-          firstWriteOp = op;
-        seenWrite = true;
-      }
-    }
-  });
-  return readBeforeWrite && (firstWriteOp != nullptr);
-}
-
 // Local symbolic evaluation context for analyzing a loop nest.
 class LoopBodyAnalyzer {
 public:
@@ -280,8 +248,11 @@ public:
     analyzeBlockOps(body, loopId);
   }
 
-  void analyzeBlockOps(mlir::Block &block, int currentLoopId) {
+  void analyzeBlockOps(mlir::Block &block, int currentLoopId,
+                       mlir::Operation *stopBefore = nullptr) {
     for (mlir::Operation &op : block) {
+      if (&op == stopBefore)
+        break;
       if (!op.isRegistered()) {
         addIssueUnique(result_.issues,
                        {diag::E_UNSUPPORTED_HLFIR_OP,
@@ -625,31 +596,32 @@ private:
   }
 
   void detectLoopCarriedScalars(mlir::Region &loopRegion) {
-    // Collect all local scalar slots touched inside this loop.
-    std::unordered_set<const void *> writtenSlots;
-    std::unordered_set<const void *> readBeforeWriteSlots;
-    loopRegion.walk([&](mlir::Operation *op) {
-      if (auto st = llvm::dyn_cast<fir::StoreOp>(op)) {
+    // Single-pass iterative O(N) scan of all local scalar slots inside this loop
+    // (avoids both recursive mlir::Region::walk stack overflow and O(slots * ops) scans).
+    std::unordered_set<const void *> seenWrite;
+    std::unordered_set<const void *> readBeforeWrite;
+    walkOpsIterative(loopRegion, [&](mlir::Operation *op) {
+      if (auto ld = llvm::dyn_cast<fir::LoadOp>(op)) {
+        const void *p = ld.getMemref().getAsOpaquePointer();
+        if (!seenWrite.count(p))
+          readBeforeWrite.insert(p);
+      } else if (auto st = llvm::dyn_cast<fir::StoreOp>(op)) {
         mlir::Value m = st.getMemref();
         if (!ivSlots_.count(m.getAsOpaquePointer()) &&
             !m.getDefiningOp<hlfir::DesignateOp>())
-          writtenSlots.insert(m.getAsOpaquePointer());
+          seenWrite.insert(m.getAsOpaquePointer());
       } else if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(op)) {
         mlir::Value lhs = asgn.getLhs();
         if (!ivSlots_.count(lhs.getAsOpaquePointer()) &&
             !lhs.getDefiningOp<hlfir::DesignateOp>() &&
             !inspectFortranType(lhs.getType()).isArray)
-          writtenSlots.insert(lhs.getAsOpaquePointer());
+          seenWrite.insert(lhs.getAsOpaquePointer());
       }
     });
 
-    for (const void *ptr : writtenSlots) {
-      mlir::Value slot = mlir::Value::getFromOpaquePointer(ptr);
-      mlir::Operation *firstR = nullptr;
-      mlir::Operation *firstW = nullptr;
-      if (isReadBeforeWriteInRegion(slot, loopRegion, firstR, firstW)) {
+    for (const void *ptr : seenWrite) {
+      if (readBeforeWrite.count(ptr))
         loopCarriedSlots_.insert(ptr);
-      }
     }
   }
 
@@ -716,7 +688,7 @@ private:
     }
   }
 
-  void handleIfOp(fir::IfOp ifOp, int currentLoopId) {
+  void checkIfConditionalMinMax(fir::IfOp ifOp) {
     // Check for MIN/MAX / ARGMIN/ARGMAX conditional reduction pattern!
     // Pattern: IF (cand < best) THEN best = cand [; best_idx = iv] END IF
     if (auto cmpF = ifOp.getCondition().getDefiningOp<mlir::arith::CmpFOp>()) {
@@ -749,30 +721,79 @@ private:
                                  cmpI.getPredicate() ==
                                      mlir::arith::CmpIPredicate::sge);
     }
+  }
 
-    auto savedEnv = slotEnv_;
-    if (!ifOp.getThenRegion().empty())
-      analyzeBlockOps(ifOp.getThenRegion().front(), currentLoopId);
-    auto thenEnv = slotEnv_;
-    slotEnv_ = savedEnv;
-    if (!ifOp.getElseRegion().empty())
-      analyzeBlockOps(ifOp.getElseRegion().front(), currentLoopId);
+  void handleIfOp(fir::IfOp rootIf, int currentLoopId) {
+    // Unwrap linear `if / else if / else if / ... / else` chains iteratively so
+    // deeply nested chains use O(1) C++ stack frames and O(1) environment copies.
+    auto initialEnv = slotEnv_;
+    std::unordered_map<const void *, ExprPtr> joinedEnv;
+    bool hasFirstBranch = false;
+    bool hasFinalElse = false;
 
-    // Conservative join of local scalar slots modified inside branches:
-    // keep slots untouched by both branches, drop conflicting writes.
-    for (auto it = savedEnv.begin(); it != savedEnv.end(); ++it) {
-      auto tIt = thenEnv.find(it->first);
-      auto eIt = slotEnv_.find(it->first);
-      if (tIt != thenEnv.end() && eIt != slotEnv_.end() && tIt->second &&
-          eIt->second && tIt->second->equals(*eIt->second)) {
-        slotEnv_[it->first] = tIt->second;
-      } else if (tIt != thenEnv.end() && !ifOp.getElseRegion().empty()) {
-        slotEnv_.erase(it->first);
-      } else if (tIt != thenEnv.end() && ifOp.getElseRegion().empty() &&
-                 tIt->second != it->second) {
-        slotEnv_.erase(it->first);
+    auto mergeBranchIntoJoined =
+        [&](const std::unordered_map<const void *, ExprPtr> &branchEnv) {
+          if (!hasFirstBranch) {
+            joinedEnv = branchEnv;
+            hasFirstBranch = true;
+            return;
+          }
+          for (auto it = joinedEnv.begin(); it != joinedEnv.end();) {
+            auto bIt = branchEnv.find(it->first);
+            if (bIt != branchEnv.end() && it->second && bIt->second &&
+                it->second->equals(*bIt->second)) {
+              ++it;
+            } else {
+              it = joinedEnv.erase(it);
+            }
+          }
+        };
+
+    fir::IfOp curIf = rootIf;
+    while (curIf) {
+      checkIfConditionalMinMax(curIf);
+
+      // Analyze THEN branch
+      slotEnv_ = initialEnv;
+      if (!curIf.getThenRegion().empty())
+        analyzeBlockOps(curIf.getThenRegion().front(), currentLoopId);
+      mergeBranchIntoJoined(slotEnv_);
+
+      // Inspect ELSE region: if it ends with a chained `fir.if` (`else if`),
+      // analyze the condition-setup ops before it and advance iteratively!
+      if (curIf.getElseRegion().empty()) {
+        hasFinalElse = false;
+        curIf = nullptr;
+        break;
+      }
+
+      mlir::Block &elseBlk = curIf.getElseRegion().front();
+      fir::IfOp nextChainIf = nullptr;
+      for (mlir::Operation &eop : elseBlk) {
+        if (auto innerIf = llvm::dyn_cast<fir::IfOp>(&eop)) {
+          mlir::Operation *next = eop.getNextNode();
+          if (!next || next == elseBlk.getTerminator()) {
+            nextChainIf = innerIf;
+            break;
+          }
+        }
+      }
+
+      slotEnv_ = initialEnv;
+      if (nextChainIf) {
+        analyzeBlockOps(elseBlk, currentLoopId, nextChainIf.getOperation());
+        curIf = nextChainIf;
+      } else {
+        hasFinalElse = true;
+        analyzeBlockOps(elseBlk, currentLoopId);
+        mergeBranchIntoJoined(slotEnv_);
+        curIf = nullptr;
       }
     }
+
+    if (!hasFinalElse)
+      mergeBranchIntoJoined(initialEnv);
+    slotEnv_ = std::move(joinedEnv);
   }
 
   void checkConditionalMinMax(fir::IfOp ifOp, mlir::Value lhs, mlir::Value rhs,

@@ -666,7 +666,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
 
   // Step 1: Collect all hlfir.declare ops (first pass so evalExtentExpr can resolve scalar dummies).
   std::vector<hlfir::DeclareOp> declareOps;
-  funcOp.walk([&](mlir::Operation *op) {
+  walkOpsIterative(funcOp.getOperation(), [&](mlir::Operation *op) {
     if (!op->isRegistered()) {
       inv.hasUnregisteredOps = true;
       inv.unregisteredOpNames.push_back(op->getName().getStringRef().str());
@@ -823,7 +823,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
       return cur;
     };
 
-    funcOp.walk([&](fir::StoreOp st) {
+    walkOpsIterative<fir::StoreOp>(funcOp.getOperation(), [&](fir::StoreOp st) {
       // Only consider stores to local Fortran pointer variables (not inside loops).
       if (st->getParentOfType<fir::DoLoopOp>())
         return;
@@ -858,7 +858,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
   }
 
   // Step 3: Collect loops, whole-array ops, and call sites.
-  funcOp.walk([&](mlir::Operation *op) {
+  walkOpsIterative(funcOp.getOperation(), [&](mlir::Operation *op) {
     if (auto dl = llvm::dyn_cast<fir::DoLoopOp>(op)) {
       inv.doLoops.push_back(dl);
     } else if (auto call = llvm::dyn_cast<fir::CallOp>(op)) {

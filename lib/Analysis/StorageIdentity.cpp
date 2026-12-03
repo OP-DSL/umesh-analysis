@@ -212,7 +212,7 @@ detectPointerBindInFunc(const FunctionInventory &inv) {
   mlir::func::FuncOp fn = inv.funcOp;
 
   // Check if any dummy arg is fed into hlfir.product (BookLeaf's `dsize = PRODUCT(idims)`).
-  fn.walk([&](mlir::Operation *op) {
+  walkOpsIterative(fn.getOperation(), [&](mlir::Operation *op) {
     if (auto prod = llvm::dyn_cast<hlfir::ProductOp>(op)) {
       if (const auto *v = inv.lookupVar(prod.getArray())) {
         if (v->dummyArgIdx >= 0)
@@ -237,7 +237,7 @@ detectPointerBindInFunc(const FunctionInventory &inv) {
   //   fir.store %i to (fir.coordinate_of %tmpCptr, __address)
   //   hlfir.assign (hlfir.as_expr %tmpCptr) to %caddrSlot
   std::unordered_map<const void *, int> tmpCptrToSrcArg;
-  fn.walk([&](fir::StoreOp st) {
+  walkOpsIterative<fir::StoreOp>(fn.getOperation(), [&](fir::StoreOp st) {
     if (auto coord = st.getMemref().getDefiningOp<fir::CoordinateOp>()) {
       // Check if storing box_addr(dummy_arg) into __builtin_c_ptr
       auto recInfo = inspectFortranType(coord.getRef().getType());
@@ -256,7 +256,7 @@ detectPointerBindInFunc(const FunctionInventory &inv) {
   });
 
   // Propagate through hlfir.assign %expr(%tmpCptr) to %caddrSlot
-  fn.walk([&](hlfir::AssignOp asgn) {
+  walkOpsIterative<hlfir::AssignOp>(fn.getOperation(), [&](hlfir::AssignOp asgn) {
     mlir::Value rhs = unwrapHLFIRValue(asgn.getRhs());
     if (auto decl = rhs.getDefiningOp<hlfir::DeclareOp>())
       rhs = decl.getMemref();
@@ -278,7 +278,7 @@ detectPointerBindInFunc(const FunctionInventory &inv) {
   //   %box = fir.embox %ptr(...)
   //   fir.store %box to %dstField (hlfir.designate %dstArg{"raddr"})
   std::optional<PointerBindSummary> found;
-  fn.walk([&](fir::StoreOp st) {
+  walkOpsIterative<fir::StoreOp>(fn.getOperation(), [&](fir::StoreOp st) {
     if (found.has_value())
       return;
     auto embox = st.getValue().getDefiningOp<fir::EmboxOp>();

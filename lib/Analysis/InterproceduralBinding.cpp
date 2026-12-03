@@ -83,7 +83,7 @@ static ExprPtr extractActualScalarBinding(
       ExprPtr found;
       int assignCount = 0;
       mlir::func::FuncOp callerFn = callerInv.funcOp;
-      callerFn.walk([&](hlfir::AssignOp asgn) {
+      walkOpsIterative<hlfir::AssignOp>(callerFn.getOperation(), [&](hlfir::AssignOp asgn) {
         if (asgn.getLhs() == v->hlfirBase || asgn.getLhs() == v->firBase) {
           ++assignCount;
           if (assignCount == 1) {

@@ -11,16 +11,42 @@
 #include "FUA/Report/ReportEmitters.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Verifier.h"
 
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <unordered_map>
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 namespace {
+
+// Raise the soft stack limit up to 64 MB (capped by rlim_max) so MLIR internal
+// passes (parseSourceFile, verify, clone) tolerate deeply nested Fortran HLFIR
+// even on HPC login nodes with small default soft stack limits.
+void ensureGenerousStackLimit() {
+#ifdef __linux__
+  constexpr rlim_t kDesiredStack = 64ULL * 1024ULL * 1024ULL;
+  struct rlimit rl {};
+  if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+    rlim_t target = kDesiredStack;
+    if (rl.rlim_max != RLIM_INFINITY && target > rl.rlim_max)
+      target = rl.rlim_max;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < target) {
+      rl.rlim_cur = target;
+      (void)setrlimit(RLIMIT_STACK, &rl);
+    }
+  }
+#endif
+}
+
 llvm::cl::opt<std::string> inputFile(
     "input", llvm::cl::desc("Single HLFIR/MLIR input file"),
     llvm::cl::value_desc("filename"));
@@ -67,12 +93,30 @@ llvm::cl::opt<unsigned> maxReproducers(
 llvm::cl::opt<bool> dumpSummary(
     "summary", llvm::cl::desc("Print whole-program analysis summary to stdout"),
     llvm::cl::init(true));
+llvm::cl::opt<bool> verboseLog(
+    "verbose", llvm::cl::desc("Print phase progress and timings to stderr"),
+    llvm::cl::init(false));
+llvm::cl::alias verboseLogAlias("v", llvm::cl::desc("Alias for --verbose"),
+                                llvm::cl::aliasopt(verboseLog));
 } // namespace
 
 int main(int argc, char **argv) {
+  ensureGenerousStackLimit();
   llvm::InitLLVM y(argc, argv);
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "fortran-umesh-analyzer whole-program CLI\n");
+
+  auto tStart = std::chrono::steady_clock::now();
+  auto logPhase = [&](llvm::StringRef msg) {
+    if (!verboseLog)
+      return;
+    double sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart)
+            .count();
+    llvm::errs() << "[fua-analyze " << llvm::format("%.1fs", sec) << "] " << msg
+                 << "\n";
+    llvm::errs().flush();
+  };
 
   mlir::DialectRegistry registry;
   fua::registerAllFUADialects(registry);
@@ -92,6 +136,7 @@ int main(int argc, char **argv) {
 
   std::optional<fua::WholeProgram> wpHolder;
   if (!manifestFile.empty()) {
+    logPhase("Loading manifest and HLFIR units...");
     auto mOrErr = fua::loadProjectManifest(manifestFile);
     if (!mOrErr) {
       llvm::errs() << "error: " << llvm::toString(mOrErr.takeError()) << "\n";
@@ -104,6 +149,7 @@ int main(int argc, char **argv) {
     }
     wpHolder = std::move(*wpOrErr);
   } else if (!inputFile.empty()) {
+    logPhase("Loading single HLFIR/MLIR input...");
     auto wpOrErr = fua::loadSingleFileProgram(inputFile, context);
     if (!wpOrErr) {
       llvm::errs() << "error: " << llvm::toString(wpOrErr.takeError()) << "\n";
@@ -116,9 +162,15 @@ int main(int argc, char **argv) {
   }
 
   fua::WholeProgram &wp = *wpHolder;
+  logPhase("Loaded " + std::to_string(wp.units.size()) + " unit(s), " +
+           std::to_string(wp.funcBySymbol.size()) +
+           " function(s); running whole-program loop analysis...");
   auto wpRes = fua::runWholeProgramLoopAnalysis(wp, hints, strictConsoleIO);
+  logPhase("Running mesh discovery...");
   fua::MeshModel model = fua::runMeshDiscovery(wp, wpRes, hints);
+  logPhase("Running off-loop audit...");
   fua::runOffLoopAudit(wp, wpRes, hints, model);
+  logPhase("Emitting requested outputs...");
 
   std::filesystem::path outPath(outDir.getValue());
   if (emitReports || emitOP2Map || emitUMesh || emitLLMDiagnostics)

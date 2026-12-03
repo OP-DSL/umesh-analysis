@@ -5,7 +5,24 @@
 #include "FUA/Redaction/Redaction.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 int main(int argc, char **argv) {
+#ifdef __linux__
+  constexpr rlim_t kDesiredStack = 64ULL * 1024ULL * 1024ULL;
+  struct rlimit rl {};
+  if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+    rlim_t target = kDesiredStack;
+    if (rl.rlim_max != RLIM_INFINITY && target > rl.rlim_max)
+      target = rl.rlim_max;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < target) {
+      rl.rlim_cur = target;
+      (void)setrlimit(RLIMIT_STACK, &rl);
+    }
+  }
+#endif
   fua::registerFUALoopAnalysisPass();
   fua::registerFUAAnonymizePass();
 
