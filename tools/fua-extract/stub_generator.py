@@ -152,11 +152,165 @@ def infer_symbol_kinds(
     return kinds
 
 
+RE_TYPE_DEF = re.compile(
+    r"^\s*type(?:\s*,[^:]*)?\s*(?:::\s*|\s+)([A-Za-z_]\w*)\b", re.IGNORECASE
+)
+RE_TYPE_VAR_DECL = re.compile(r"^\s*type\s*\(", re.IGNORECASE)
+RE_END_TYPE = re.compile(r"^\s*end\s*type\b", re.IGNORECASE)
+RE_INTERFACE_START = re.compile(
+    r"^\s*(?:abstract\s+)?interface(?:\s+([A-Za-z_]\w*))?\b", re.IGNORECASE
+)
+RE_END_INTERFACE = re.compile(r"^\s*end\s*interface\b", re.IGNORECASE)
+RE_CONTAINS = re.compile(r"^\s*contains\s*(?:!.*)?$", re.IGNORECASE)
+RE_END_MODULE = re.compile(r"^\s*end\s*module\b", re.IGNORECASE)
+RE_END_PROC = re.compile(r"^\s*end\s*(?:subroutine|function)\b", re.IGNORECASE)
+RE_PROC_DEF = re.compile(
+    r"^\s*(?:(?:pure|impure|elemental|recursive|module)\s+)*"
+    r"(?P<ret>(?:integer|real|double\s+precision|logical|complex|type\s*\([^)]*\))(?:\s*\([^)]*\))?)?"
+    r"\s*(?P<kind>subroutine|function)\s+(?P<name>[A-Za-z_]\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_module_spec_stub(mod_name: str, source_path: Path) -> str | None:
+    """Extract the specification part (USEs, derived TYPE definitions, parameters,
+    module variables) of a failed module before CONTAINS, replacing contained
+    procedure bodies with lightweight `external` declarations."""
+    try:
+        raw_lines = source_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    low = mod_name.lower()
+    in_mod = False
+    in_contains = False
+    in_type = False
+    in_type_contains = False
+    interface_depth = 0
+    proc_depth = 0
+    in_proc_contains = False
+    spec_lines: list[str] = []
+    interface_names: set[str] = set()
+    contained_procs: list[tuple[str, str]] = []  # (name, optional_scalar_ret_type)
+    mod_start_re = re.compile(
+        rf"^\s*module\s+{re.escape(low)}\b", re.IGNORECASE
+    )
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not in_mod:
+            if mod_start_re.match(line):
+                in_mod = True
+                spec_lines.append(line)
+            continue
+
+        if not in_contains:
+            if interface_depth == 0 and not in_type and RE_END_MODULE.match(line):
+                break
+            if RE_INTERFACE_START.match(line):
+                m_if = RE_INTERFACE_START.match(line)
+                if m_if and m_if.group(1):
+                    interface_names.add(m_if.group(1).lower())
+                interface_depth += 1
+                spec_lines.append(line)
+                continue
+            if interface_depth > 0:
+                if RE_END_INTERFACE.match(line):
+                    interface_depth -= 1
+                if re.match(r"^\s*module\s+procedure\b", line, re.IGNORECASE):
+                    spec_lines.append(f"! [fua-extract fallback] {line}")
+                else:
+                    spec_lines.append(line)
+                continue
+
+            if not in_type and not RE_TYPE_VAR_DECL.match(line) and RE_TYPE_DEF.match(line):
+                in_type = True
+                in_type_contains = False
+                spec_lines.append(line)
+                continue
+            if in_type:
+                if RE_END_TYPE.match(line):
+                    in_type = False
+                    in_type_contains = False
+                    spec_lines.append(line)
+                    continue
+                if RE_CONTAINS.match(line):
+                    in_type_contains = True
+                    spec_lines.append(f"! [fua-extract fallback] {line}")
+                    continue
+                if in_type_contains:
+                    spec_lines.append(f"! [fua-extract fallback] {line}")
+                    continue
+                spec_lines.append(line)
+                continue
+
+            if RE_CONTAINS.match(line):
+                in_contains = True
+                continue
+            if re.match(r"^\s*#\s*error\b", stripped, re.IGNORECASE):
+                spec_lines.append(f"! [fua-extract fallback] ignored: {stripped}")
+                continue
+            spec_lines.append(line)
+        else:
+            if proc_depth == 0 and RE_END_MODULE.match(line):
+                break
+            if RE_END_PROC.match(line):
+                if proc_depth > 0:
+                    proc_depth -= 1
+                if proc_depth == 0:
+                    in_proc_contains = False
+                continue
+            if proc_depth > 0 and RE_CONTAINS.match(line):
+                in_proc_contains = True
+                continue
+            m = RE_PROC_DEF.match(line)
+            if m:
+                if proc_depth == 0 and not in_proc_contains:
+                    ret = (m.group("ret") or "").strip() if m.group("kind").lower() == "function" else ""
+                    contained_procs.append((m.group("name"), ret))
+                proc_depth += 1
+
+    if not in_mod or not spec_lines:
+        return None
+
+    filtered = list(spec_lines)
+    seen_procs: set[str] = set(interface_names)
+    for proc, ret in contained_procs:
+        pl = proc.lower()
+        if pl not in seen_procs:
+            seen_procs.add(pl)
+            if ret:
+                filtered.append(f"  {ret}, external :: {proc}")
+            else:
+                filtered.append(f"  external :: {proc}")
+    filtered.append(f"end module {mod_name}")
+    return "\n".join(filtered) + "\n"
+
+
+def extract_defined_types_from_source(source_path: Path | None) -> set[str]:
+    """Scan a Fortran source file for derived type names defined via `type :: Name`."""
+    found: set[str] = set()
+    if not source_path or not source_path.is_file():
+        return found
+    try:
+        text = source_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return found
+    for line in text.splitlines():
+        if re.match(r"^\s*type\s*\(", line, re.IGNORECASE):
+            continue
+        m = RE_TYPE_DEF.match(line)
+        if m:
+            found.add(m.group(1).lower())
+    return found
+
+
 def generate_module_stub(
     mod_name: str,
     symbols: set[str],
     units: Iterable[SourceUnitInfo],
     stub_dir: Path,
+    failed_source: Path | None = None,
 ) -> GeneratedStub:
     stub_dir.mkdir(parents=True, exist_ok=True)
     low = mod_name.lower()
@@ -171,7 +325,20 @@ def generate_module_stub(
         stub_path.write_text(src, encoding="utf-8")
         return GeneratedStub(low, "mpi", stub_path)
 
-    kinds = infer_symbol_kinds(low, symbols, units)
+    all_symbols = set(symbols)
+    units_list = list(units)
+    for u in units_list:
+        for use in u.uses:
+            if use.module == low:
+                all_symbols.update(use.only_symbols)
+
+    defined_types = extract_defined_types_from_source(failed_source)
+    all_symbols.update(defined_types)
+
+    kinds = infer_symbol_kinds(low, all_symbols, units_list)
+    for tname in defined_types:
+        kinds[tname] = "type"
+
     lines = [f"module {low}", "  implicit none"]
     for sym, kind in sorted(kinds.items()):
         if kind == "type":

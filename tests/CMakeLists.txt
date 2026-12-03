@@ -104,4 +104,14 @@ if(FUA_FLANG_EXECUTABLE)
       --fixture-dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       --flang-root "${_fua_flang_root}"
   )
+
+  add_test(
+    NAME e2e_extract_resilience
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_extract_resilience.py"
+      --fua-extract "${CMAKE_SOURCE_DIR}/tools/fua-extract/fua_extract.py"
+      --fua-analyze "$<TARGET_FILE:fua-analyze>"
+      --fua-opt "$<TARGET_FILE:fua-opt>"
+      --flang-root "${_fua_flang_root}"
+  )
 endif()

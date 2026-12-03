@@ -22,6 +22,7 @@ from dep_graph import (
 )
 from stub_generator import (
     GeneratedStub,
+    extract_module_spec_stub,
     generate_missing_include_stubs,
     generate_module_stub,
 )
@@ -82,6 +83,233 @@ def detect_flang_tools(flang_root: Path | None) -> tuple[Path, Path, str]:
     return flang_bin, iso_mod.parent, version
 
 
+def extract_local_flang_errors(stderr: str, max_items: int = 4) -> list[str]:
+    """Extract readable local Flang error lines WITH real symbol names and line numbers
+    (for local developer terminal/logs only; never emitted into redacted_diagnostics)."""
+    errors: list[str] = []
+    seen: set[str] = set()
+    for line in stderr.splitlines():
+        m = re.search(r":(\d+):\d+:\s*error:\s*(.+)$", line)
+        if not m:
+            continue
+        entry = f"L{m.group(1)}: {m.group(2).strip()}"
+        if entry not in seen:
+            seen.add(entry)
+            errors.append(entry)
+            if len(errors) >= max_items:
+                break
+    if not errors:
+        for line in stderr.splitlines():
+            m = re.search(r"\berror:\s*(.+)$", line)
+            if not m:
+                continue
+            entry = m.group(1).strip()
+            if entry not in seen:
+                seen.add(entry)
+                errors.append(entry)
+                if len(errors) >= max_items:
+                    break
+    return errors
+
+
+RE_LOGICAL_CMP_ERR = re.compile(
+    r"^(.+?):(\d+):(\d+):\s*error:\s*LOGICAL operands must be compared using \.EQV\. or \.NEQV\.",
+    re.MULTILINE,
+)
+RE_CPP_HASH_ERROR = re.compile(r"^(.+?):(\d+):\d+:\s*error:\s*#\s*error\b", re.MULTILINE)
+RE_DATE_AND_TIME_ERR = re.compile(
+    r"^(.+?):(\d+):\d+:\s*error:\s*VALUES= argument to DATE_AND_TIME must have at least 8 elements",
+    re.MULTILINE,
+)
+RE_CMP_OP = re.compile(r"(==|/=|\.(?:eq|ne)\.)", re.IGNORECASE)
+RE_CALL_DATE_AND_TIME = re.compile(r"\bcall\s+date_and_time\s*\(", re.IGNORECASE)
+
+
+def _find_code_end_before_comment(line: str) -> int:
+    in_s = False
+    in_d = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == "!" and not in_s and not in_d:
+            return idx
+    return len(line)
+
+
+def _replace_logical_cmp_on_line(line: str, col_1based: int) -> tuple[str, bool]:
+    """Surgically replace the ==/.eq. or /=/.ne. operator for a Flang-reported LOGICAL comparison.
+
+    Flang reports `col_1based` at the start of the LHS operand (e.g. `a` in `a == .true.`),
+    so we search forward from `col0` tracking parenthesis depth to find the first top-level
+    comparison operator belonging to that expression (skipping nested comparisons such as
+    `(i == 1) == flag`), falling back to the nearest operator if macro expansion shifted cols.
+    """
+    code_end = _find_code_end_before_comment(line)
+    in_s = False
+    in_d = False
+    outside = [False] * code_end
+    for idx in range(code_end):
+        ch = line[idx]
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif not in_s and not in_d:
+            outside[idx] = True
+
+    matches: list[re.Match[str]] = []
+    for m in RE_CMP_OP.finditer(line, 0, code_end):
+        if all(outside[pos] for pos in range(m.start(), m.end())):
+            matches.append(m)
+    if not matches:
+        return line, False
+
+    col0 = max(0, min(col_1based - 1, code_end))
+    # Compute parenthesis depth relative to col0 for positions >= col0.
+    depth_at: dict[int, int] = {}
+    depth = 0
+    for idx in range(col0, code_end):
+        depth_at[idx] = depth
+        if outside[idx]:
+            if line[idx] == "(":
+                depth += 1
+            elif line[idx] == ")":
+                depth = max(0, depth - 1)
+
+    forward_top = [m for m in matches if m.start() >= col0 and depth_at.get(m.start(), 0) == 0]
+    forward_any = [m for m in matches if m.start() >= col0]
+    if forward_top:
+        best = forward_top[0]
+    elif forward_any:
+        best = forward_any[0]
+    else:
+        best = min(
+            matches,
+            key=lambda m: min(abs(m.start() - col0), abs(m.end() - col0)),
+        )
+
+    op = best.group(1).lower()
+    repl = " .eqv. " if op in ("==", ".eq.") else " .neqv. "
+    new_line = line[: best.start()] + repl + line[best.end() :]
+    return new_line, True
+
+
+def _skip_date_and_time_at_line(out: list[str], err_idx: int) -> bool:
+    """Replace an invalid `call date_and_time(...)` statement spanning `err_idx` with `continue`."""
+    # Walk backward across & continuations to find the start of the call statement.
+    start = err_idx
+    while start > 0:
+        if RE_CALL_DATE_AND_TIME.search(out[start][: _find_code_end_before_comment(out[start])]):
+            break
+        prev_code = out[start - 1][: _find_code_end_before_comment(out[start - 1])].rstrip()
+        if prev_code.endswith("&"):
+            start -= 1
+        else:
+            break
+
+    code_end = _find_code_end_before_comment(out[start])
+    m = RE_CALL_DATE_AND_TIME.search(out[start][:code_end])
+    if not m:
+        return False
+
+    # Walk forward across & continuations belonging to this statement.
+    end = start
+    while end + 1 < len(out):
+        cur_code = out[end][: _find_code_end_before_comment(out[end])].rstrip()
+        if cur_code.endswith("&"):
+            end += 1
+        else:
+            break
+
+    prefix = out[start][: m.start()]
+    out[start] = f"{prefix}continue ! [fua-extract lenient] skipped short DATE_AND_TIME(VALUES=...)"
+    for k in range(start + 1, end + 1):
+        out[k] = f"! [fua-extract lenient] {out[k]}"
+    return True
+
+
+def _matches_target_file(err_path: str, target_source: Path | None) -> bool:
+    if target_source is None:
+        return True
+    ep = err_path.strip()
+    if ep == str(target_source):
+        return True
+    try:
+        return Path(ep).resolve() == target_source.resolve()
+    except OSError:
+        return Path(ep).name == target_source.name
+
+
+def apply_lenient_flang_fixups(
+    lines: list[str], stderr: str, target_source: Path | None = None
+) -> tuple[list[str], list[str]]:
+    """Apply surgical, Flang-line:col-pinpointed legacy compatibility fixups to an in-memory
+    copy of a failed Fortran source file (never modifies the original source tree):
+      - LOGICAL ==/.eq. -> .eqv. and /=/.ne. -> .neqv. (Intel/legacy extension)
+      - #error directives triggered by unset vendor/platform preprocessor macros
+      - CALL DATE_AND_TIME(VALUES=...) with static array size < 8 (legacy vendor laxness)
+    """
+    applied: list[str] = []
+    out = list(lines)
+
+    # 1. Comment out offending #error lines in target_source
+    hash_err_lines = sorted(
+        {
+            int(m.group(2))
+            for m in RE_CPP_HASH_ERROR.finditer(stderr)
+            if _matches_target_file(m.group(1), target_source)
+        }
+    )
+    for ln in hash_err_lines:
+        idx = ln - 1
+        if 0 <= idx < len(out) and re.match(r"^\s*#\s*error\b", out[idx], re.IGNORECASE):
+            out[idx] = f"! [fua-extract lenient] ignored: {out[idx].strip()}"
+            if "ignore_cpp_error" not in applied:
+                applied.append("ignore_cpp_error")
+
+    # 2. Replace LOGICAL == / /= comparisons at Flang's exact line:col (right-to-left per line)
+    by_line: dict[int, list[int]] = {}
+    for m in RE_LOGICAL_CMP_ERR.finditer(stderr):
+        if _matches_target_file(m.group(1), target_source):
+            by_line.setdefault(int(m.group(2)), []).append(int(m.group(3)))
+
+    for ln, cols in by_line.items():
+        idx = ln - 1
+        if not (0 <= idx < len(out)):
+            continue
+        for col in sorted(set(cols), reverse=True):
+            updated, changed = _replace_logical_cmp_on_line(out[idx], col)
+            if changed:
+                out[idx] = updated
+                if "logical_eqv" not in applied:
+                    applied.append("logical_eqv")
+            elif idx + 1 < len(out) and out[idx][: _find_code_end_before_comment(out[idx])].rstrip().endswith("&"):
+                # Operator may lie on the immediately continued line
+                updated2, changed2 = _replace_logical_cmp_on_line(out[idx + 1], 1)
+                if changed2:
+                    out[idx + 1] = updated2
+                    if "logical_eqv" not in applied:
+                        applied.append("logical_eqv")
+
+    # 3. Skip invalid short-buffer CALL DATE_AND_TIME(VALUES=...)
+    dt_lines = sorted(
+        {
+            int(m.group(2))
+            for m in RE_DATE_AND_TIME_ERR.finditer(stderr)
+            if _matches_target_file(m.group(1), target_source)
+        }
+    )
+    for ln in dt_lines:
+        idx = ln - 1
+        if 0 <= idx < len(out) and _skip_date_and_time_at_line(out, idx):
+            if "ignore_short_date_and_time" not in applied:
+                applied.append("ignore_short_date_and_time")
+
+    return out, applied
+
+
 def sanitize_flang_stderr(stderr: str) -> list[str]:
     """Strip paths, line numbers, source snippets, and quoted identifiers from Flang errors."""
     templates: list[str] = []
@@ -137,8 +365,12 @@ def run_flang_hlfir(
     preprocessed: bool,
     emit_bytecode: bool = False,
     fir_opt_bin: Path | None = None,
+    orig_source_dir: Path | None = None,
+    write_mod_dir: Path | None = None,
 ) -> tuple[bool, str]:
     out_hlfir.parent.mkdir(parents=True, exist_ok=True)
+    effective_mod_dir = write_mod_dir or mod_dir
+    effective_mod_dir.mkdir(parents=True, exist_ok=True)
     use_pipe_bc = emit_bytecode and fir_opt_bin is not None and fir_opt_bin.is_file()
     cmd = [
         str(flang_bin),
@@ -149,12 +381,15 @@ def run_flang_hlfir(
         "-fintrinsic-modules-path",
         str(intrinsic_dir),
         "-module-dir",
-        str(mod_dir),
+        str(effective_mod_dir),
         "-I",
         str(mod_dir),
-        "-I",
-        str(source.parent),
     ]
+    if effective_mod_dir != mod_dir:
+        cmd.extend(["-I", str(effective_mod_dir)])
+    if orig_source_dir and orig_source_dir != source.parent:
+        cmd.extend(["-I", str(orig_source_dir)])
+    cmd.extend(["-I", str(source.parent)])
     for inc in include_dirs:
         cmd.extend(["-I", str(inc)])
     if preprocessed:
@@ -203,7 +438,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     hlfir_dir = out_dir / "hlfir"
     mod_dir = out_dir / "mods"
     stub_dir = out_dir / "stubs"
-    for d in (out_dir, hlfir_dir, mod_dir, stub_dir):
+    log_dir = out_dir / "logs"
+    compat_dir = out_dir / "compat_src"
+    for d in (out_dir, hlfir_dir, mod_dir, stub_dir, log_dir, compat_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     flang_bin, intrinsic_dir, flang_version = detect_flang_tools(
@@ -233,9 +470,22 @@ def cmd_scan(args: argparse.Namespace) -> int:
     dag = build_dependency_graph(unit_infos)
 
     if dag.duplicate_modules:
-        sys.stderr.write("warning: duplicate module definitions detected:\n")
+        sys.stderr.write(
+            "warning: duplicate module definitions detected "
+            "(pass --exclude <file> to select the active file):\n"
+        )
         for mod, files in sorted(dag.duplicate_modules.items()):
             sys.stderr.write(f"  module {mod}: {', '.join(files)}\n")
+
+    # Units that re-define a module whose primary provider is another file write .mod files
+    # into a private scratch directory so parallel compilation never races on mods/<mod>.mod.
+    secondary_dup_rels: set[str] = set()
+    for mod, files in dag.duplicate_modules.items():
+        primary = dag.module_to_unit.get(mod)
+        primary_rel = primary.rel_path if primary else ""
+        for f_rel in files:
+            if f_rel != primary_rel:
+                secondary_dup_rels.add(f_rel)
 
     created_inc_stubs = generate_missing_include_stubs(unit_infos, user_include_dirs, stub_dir)
     include_dirs = user_include_dirs + [stub_dir]
@@ -269,6 +519,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     def compile_one(unit: SourceUnitInfo, uid: str) -> dict[str, object]:
         safe_stem = unit.rel_path.replace("/", "__").replace("\\", "__")
         out_hlfir = hlfir_dir / f"{safe_stem}.hlfir"
+        unit_write_mod_dir = (
+            out_dir / "dup_mods" / safe_stem if unit.rel_path in secondary_dup_rels else mod_dir
+        )
         ok, stderr = run_flang_hlfir(
             flang_bin=flang_bin,
             intrinsic_dir=intrinsic_dir,
@@ -281,27 +534,103 @@ def cmd_scan(args: argparse.Namespace) -> int:
             preprocessed=unit.preprocessed,
             emit_bytecode=args.bytecode,
             fir_opt_bin=fir_opt_bin,
+            write_mod_dir=unit_write_mod_dir,
         )
+
+        # Optional surgical lenient retry for legacy Fortran extensions (never touches src_dir):
+        #   - LOGICAL ==/.eq. -> .eqv., /=/.ne. -> .neqv.
+        #   - #error directives from unset vendor/license/platform macros
+        #   - CALL DATE_AND_TIME(VALUES=...) with array size < 8
+        compat_fixups: list[str] = []
+        if not ok and args.lenient_retry:
+            try:
+                cur_lines = unit.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                cur_lines = []
+            if cur_lines:
+                scratch_src = compat_dir / f"{safe_stem}{unit.path.suffix}"
+                cur_src = unit.path
+                for _attempt in range(6):
+                    new_lines, applied = apply_lenient_flang_fixups(
+                        cur_lines, stderr, target_source=cur_src
+                    )
+                    if not applied:
+                        break
+                    for tag in applied:
+                        if tag not in compat_fixups:
+                            compat_fixups.append(tag)
+                    cur_lines = new_lines
+                    scratch_src.write_text("\n".join(cur_lines) + "\n", encoding="utf-8")
+                    cur_src = scratch_src
+                    ok, stderr = run_flang_hlfir(
+                        flang_bin=flang_bin,
+                        intrinsic_dir=intrinsic_dir,
+                        mod_dir=mod_dir,
+                        include_dirs=include_dirs,
+                        defines=args.define,
+                        extra_flags=args.flang_flag,
+                        source=scratch_src,
+                        out_hlfir=out_hlfir,
+                        preprocessed=unit.preprocessed,
+                        emit_bytecode=args.bytecode,
+                        fir_opt_bin=fir_opt_bin,
+                        orig_source_dir=unit.path.parent,
+                        write_mod_dir=unit_write_mod_dir,
+                    )
+                    if ok:
+                        break
+
         final_artifact = (
             out_hlfir.with_suffix(".hlfir.mlirbc")
             if (args.bytecode and out_hlfir.with_suffix(".hlfir.mlirbc").is_file())
             else out_hlfir
         )
-        if not ok and args.stub_on_failure and unit.defines:
+
+        log_path_str = ""
+        if not ok:
+            err_log = log_dir / f"{safe_stem}.err.log"
+            err_log.write_text(stderr, encoding="utf-8")
+            log_path_str = str(err_log)
+
+        if not ok and args.stub_on_failure and unit.defines and unit.rel_path not in secondary_dup_rels:
             # Synthesize fallback stub .mod for failed modules so dependents still compile.
+            # Strategy 1: Keep real specification part (derived types, parameters, vars) before CONTAINS.
+            # Strategy 2: Synthesize typed stub from downstream USE imports + parsed `type ::` names.
             for mod in unit.defines:
-                fb_stub = generate_module_stub(mod, set(), unit_infos, stub_dir)
-                run_flang_hlfir(
-                    flang_bin,
-                    intrinsic_dir,
-                    mod_dir,
-                    include_dirs,
-                    [],
-                    [],
-                    fb_stub.source_path,
-                    stub_dir / f"fallback_{mod}.stub.hlfir",
-                    preprocessed=False,
-                )
+                fb_ok = False
+                spec_src = extract_module_spec_stub(mod, unit.path)
+                if spec_src:
+                    spec_path = stub_dir / f"fallback_spec_{mod}{unit.path.suffix}"
+                    spec_path.write_text(spec_src, encoding="utf-8")
+                    fb_ok, _ = run_flang_hlfir(
+                        flang_bin,
+                        intrinsic_dir,
+                        mod_dir,
+                        include_dirs,
+                        args.define,
+                        args.flang_flag,
+                        spec_path,
+                        stub_dir / f"fallback_spec_{mod}.stub.hlfir",
+                        preprocessed=unit.preprocessed,
+                        orig_source_dir=unit.path.parent,
+                    )
+                if not fb_ok:
+                    fb_stub = generate_module_stub(
+                        mod, set(), unit_infos, stub_dir, failed_source=unit.path
+                    )
+                    run_flang_hlfir(
+                        flang_bin,
+                        intrinsic_dir,
+                        mod_dir,
+                        include_dirs,
+                        [],
+                        [],
+                        fb_stub.source_path,
+                        stub_dir / f"fallback_{mod}.stub.hlfir",
+                        preprocessed=False,
+                    )
+
+        local_errs = extract_local_flang_errors(stderr) if not ok else []
         return {
             "unit_id": uid,
             "source_path": str(unit.path),
@@ -310,10 +639,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
             "modules_defined": unit.defines,
             "modules_used": [u.module for u in unit.uses if not u.intrinsic],
             "status": "ok" if ok else "failed",
+            "compat_fixups": compat_fixups,
+            "log_path": log_path_str,
+            "local_errors": local_errs,
             "error_summary": stderr.splitlines()[:8] if not ok else [],
             "sanitized_errors": sanitize_flang_stderr(stderr) if not ok else [],
         }
 
+    fixed_via_lenient = 0
     for level_idx, level in enumerate(dag.levels):
         assigned = []
         for unit in level:
@@ -327,13 +660,27 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 manifest_units.append(rec)
                 if rec["status"] == "ok":
                     succeeded += 1
+                    if rec["compat_fixups"]:
+                        fixed_via_lenient += 1
+                        if not args.quiet:
+                            print(
+                                f"[fua-extract] OK (lenient: {','.join(rec['compat_fixups'])}) "
+                                f"{rec['rel_path']}"
+                            )
                 else:
                     failed += 1
                     if not args.quiet:
-                        sys.stderr.write(
-                            f"[fua-extract] FAILED {rec['rel_path']}: "
-                            f"{'; '.join(rec['sanitized_errors'][:2]) or 'flang error'}\n"
-                        )
+                        if args.redact_stderr:
+                            summary_str = "; ".join(rec["sanitized_errors"][:2]) or "flang error"
+                            sys.stderr.write(f"[fua-extract] FAILED {rec['rel_path']}: {summary_str}\n")
+                        else:
+                            summary_str = "; ".join(rec["local_errors"][:2]) or (
+                                "; ".join(rec["sanitized_errors"][:2]) or "flang error"
+                            )
+                            log_hint = f" (log: {rec['log_path']})" if rec["log_path"] else ""
+                            sys.stderr.write(
+                                f"[fua-extract] FAILED {rec['rel_path']}: {summary_str}{log_hint}\n"
+                            )
 
     manifest = {
         "schema_version": 1,
@@ -358,16 +705,20 @@ def cmd_scan(args: argparse.Namespace) -> int:
             "total": len(manifest_units),
             "succeeded": succeeded,
             "failed": failed,
+            "lenient_fixed": fixed_via_lenient,
             "stubbed_modules": len(generated_stubs),
         },
     }
 
     manifest_path = out_dir / "project.fua.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    lenient_note = f", {fixed_via_lenient} lenient-fixed" if fixed_via_lenient else ""
     print(
         f"[fua-extract] Extracted {succeeded}/{len(manifest_units)} units "
-        f"({failed} failed, {len(generated_stubs)} external stubs) -> {manifest_path}"
+        f"({failed} failed{lenient_note}, {len(generated_stubs)} external stubs) -> {manifest_path}"
     )
+    if failed > 0 and not args.quiet:
+        print(f"[fua-extract] Full Flang stderr logs saved under {log_dir}")
     return 0 if succeeded > 0 else 1
 
 
@@ -470,6 +821,12 @@ def main() -> int:
     p_scan.add_argument("--fua-opt", help="Path to fua-opt or fir-opt for bytecode emission")
     p_scan.add_argument("--keep-included", action="store_true",
                         help="Do not skip Fortran files that are INCLUDEd by another unit")
+    p_scan.add_argument("--lenient-retry", action="store_true", default=True,
+                        help="Retry failed files with surgical legacy Fortran fixups (LOGICAL ==/.eqv., #error, short DATE_AND_TIME) on temp copies (default on)")
+    p_scan.add_argument("--strict-flang", dest="lenient_retry", action="store_false",
+                        help="Disable lenient legacy compatibility retry")
+    p_scan.add_argument("--redact-stderr", action="store_true",
+                        help="Print redacted <ID>/<STR> diagnostics to local terminal instead of real Flang errors")
     p_scan.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     p_scan.add_argument("-q", "--quiet", action="store_true")
     p_scan.set_defaults(func=cmd_scan)
