@@ -446,11 +446,17 @@ private:
     if (const auto *curVar = inv_.lookupVar(cur))
       return curVar->shortName;
 
+    bool curIsArray = inspectFortranType(cur.getType()).isArray;
     std::vector<std::string> fields;
     mlir::Value walk = cur;
     int guard = 0;
     while (walk && guard++ < 12) {
       if (const auto *v = inv_.lookupVar(walk)) {
+        // Fortran C618 (Intel #6159): a component cannot be an array if the
+        // encompassing structure is also an array (`sendbuf(p)%buf` cannot be
+        // written as standalone `sendbuf%buf`).
+        if (!fields.empty() && v->typeInfo.isArray && curIsArray)
+          return "";
         std::reverse(fields.begin(), fields.end());
         std::string out = v->shortName;
         for (const auto &f : fields)
@@ -458,6 +464,8 @@ private:
         return out;
       }
       if (auto d = walk.getDefiningOp<hlfir::DesignateOp>()) {
+        if (!fields.empty() && !d.getIndices().empty())
+          return "";
         if (d.getComponent().has_value())
           fields.push_back(d.getComponent()->str());
         walk = unwrapHLFIRValue(d.getMemref());
@@ -493,10 +501,12 @@ private:
         std::string le = buildLocalFortranExpr(val);
         if (!le.empty()) {
           sub->localExpr = le;
-          if (const auto *pv = inv_.lookupVar(val)) {
-            sub->typeInfo.isPointer = sub->typeInfo.isPointer || pv->isPointer;
-            sub->typeInfo.isAllocatable =
-                sub->typeInfo.isAllocatable || pv->isAllocatable;
+          const DeclaredVarInfo *pv = inv_.lookupVar(val);
+          if (!pv)
+            pv = inv_.lookupVar(unwrapHLFIRValue(val));
+          if (pv) {
+            sub->typeInfo.isPointer = pv->isPointer;
+            sub->typeInfo.isAllocatable = pv->isAllocatable;
             sub->isOptional = pv->isOptional;
             sub->isAssumedSize = pv->isAssumedSize;
           }

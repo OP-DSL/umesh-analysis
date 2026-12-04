@@ -56,7 +56,14 @@ module secret_mesh_data
     procedure :: update_polygons => holder_update_polygons
   end type poly_holder_t
 
+  ! Array of derived types containing an allocatable array component
+  ! (Fortran C618 / Intel #6159 forbids standalone `sendbuf%buf`!).
+  type :: comm_buf_t
+    integer, allocatable :: buf(:)
+  end type comm_buf_t
+
   integer :: n_nodes, n_cells, n_edges
+  type(comm_buf_t), allocatable :: sendbuf(:)
   real(8), allocatable, target :: node_x(:)
   real(8), allocatable, target :: cell_vol(:)
   real(8), allocatable :: cell_out(:)
@@ -180,6 +187,17 @@ contains
     end do
   end subroutine perm_reorder_kernel
 
+  subroutine comm_pack_kernel(p, n_c, perm, dst)
+    use secret_mesh_data, only: sendbuf
+    integer, intent(in) :: p, n_c
+    integer, intent(in) :: perm(n_c)
+    real(8), intent(inout) :: dst(n_c)
+    integer :: i
+    do i = 1, n_c
+      dst(sendbuf(p)%buf(i)) = dst(perm(i)) + 0.25d0
+    end do
+  end subroutine comm_pack_kernel
+
   subroutine dead_unexercised_kernel(n_c, a)
     integer, intent(in) :: n_c
     real(8), intent(inout) :: a(n_c)
@@ -212,6 +230,8 @@ program secret_cfd_driver
   allocate(work_pool(2 * n_cells))
   allocate(cell_perm(n_cells))
   allocate(holder%polygons(n_cells))
+  allocate(sendbuf(2))
+  allocate(sendbuf(1)%buf(n_cells), sendbuf(2)%buf(n_cells))
 
   do i = 1, n_nodes
     node_x(i) = real(i, 8)
@@ -220,6 +240,8 @@ program secret_cfd_driver
     cell_vol(i) = real(i, 8) * 0.25d0
     cell_out(i) = 0.0d0
     cell_perm(i) = n_cells - i + 1
+    sendbuf(1)%buf(i) = i
+    sendbuf(2)%buf(i) = i
   end do
   do i = 1, n_edges
     edge_flux(i) = 0.0d0
@@ -228,6 +250,11 @@ program secret_cfd_driver
   end do
   work_pool = 1.0d0
   p_vol => cell_vol
+
+  ! Direct loop over pointer-to-allocatable (must guard with associated, not allocated!)
+  do i = 1, n_cells
+    cell_out(i) = cell_out(i) + p_vol(i) * 0.0d0
+  end do
 
   call pure_scale(n_cells, cell_vol)
 
@@ -239,6 +266,7 @@ program secret_cfd_driver
     call work_slice_kernel(n_cells, work_pool(1:n_cells), work_pool(n_cells+1:2*n_cells))
     call perm_reorder_kernel(n_cells, cell_perm, cell_vol, cell_out)
     call holder%update_polygons(n_cells)
+    call comm_pack_kernel(1, n_cells, cell_perm, cell_out)
   end do
 
   env_val = ''
@@ -600,6 +628,60 @@ def main() -> int:
         assert_true(
             not any(tok in ln for ln in fua_call_lines for tok in ("loc(", "shape(", "int(")),
             f"zero loc()/shape()/int() calls emitted in instrumented user scope (immune to shadowed names)\nLINES:\n{fua_call_lines}",
+        )
+        assert_true(
+            "sendbuf%buf" not in kernels_inst,
+            "never emitted illegal array-of-struct component reference `sendbuf%buf` (Fortran C618 / #6159)",
+        )
+        main_inst = (staged_dir / "src" / "main.F90").read_text(encoding="utf-8")
+        assert_true(
+            "allocated(p_vol)" not in main_inst,
+            "never emitted illegal `allocated(p_vol)` on pointer-to-allocatable `p_vol`",
+        )
+
+        # Also verify fua-instrument defends against legacy codebase_map.json
+        # that still contained `sendbuf%buf` (array-of-struct) or both is_allocatable+is_pointer!
+        legacy_map = json.loads((rep_static / "codebase_map.json").read_text(encoding="utf-8"))
+        for lp in legacy_map.get("loops", []):
+            if "comm_pack_kernel" in lp.get("enclosing_func", ""):
+                lp.setdefault("accesses", []).append(
+                    {
+                        "target": "sendbuf%buf",
+                        "target_key": "legacy:sendbuf%buf",
+                        "local_expr": "sendbuf%buf",
+                        "kind": "dat",
+                        "elem_bytes": 4,
+                        "rank": 1,
+                        "is_integer": True,
+                        "is_allocatable": True,
+                        "is_pointer": False,
+                        "is_optional": False,
+                        "is_assumed_size": False,
+                        "is_map": True,
+                    }
+                )
+        legacy_map_path = tmp / "legacy_codebase_map.json"
+        legacy_map_path.write_text(json.dumps(legacy_map), encoding="utf-8")
+        legacy_staged = tmp / "legacy_staged"
+        p_legacy = subprocess.run(
+            [
+                sys.executable,
+                args.fua_instrument,
+                "--src",
+                str(src_dir),
+                "--map",
+                str(legacy_map_path),
+                "--out-dir",
+                str(legacy_staged),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert_true(
+            p_legacy.returncode == 0
+            and "sendbuf%buf" not in (legacy_staged / "src" / "kernels.F90").read_text(encoding="utf-8"),
+            "fua-instrument suppresses legacy `sendbuf%buf` from older codebase_map.json via Fortran source scan",
         )
 
         # 3. Compile & run staged copy (default integer kind)

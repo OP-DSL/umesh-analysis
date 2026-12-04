@@ -117,6 +117,8 @@ class ProcSpan:
     contains_line: Optional[int] = None
     first_exec_stmt_idx: Optional[int] = None
     indent: str = "  "
+    declared_vars: Set[str] = dataclasses.field(default_factory=set)
+    array_vars: Set[str] = dataclasses.field(default_factory=set)
     assumed_size_vars: Set[str] = dataclasses.field(default_factory=set)
     allocatable_vars: Set[str] = dataclasses.field(default_factory=set)
     pointer_vars: Set[str] = dataclasses.field(default_factory=set)
@@ -426,7 +428,7 @@ def parse_do_bounds(code: str) -> Optional[Tuple[Optional[str], Optional[str], s
 
 
 def scan_var_attrs_in_decl(code: str, proc: ProcSpan) -> None:
-    """Heuristically extract assumed-size/allocatable/pointer/optional attrs from decls."""
+    """Heuristically extract declared/array/assumed-size/allocatable/pointer/optional attrs."""
     low = code.lower()
     if "::" in code:
         lhs, rhs = code.split("::", 1)
@@ -435,15 +437,22 @@ def scan_var_attrs_in_decl(code: str, proc: ProcSpan) -> None:
         has_ptr = bool(re.search(r"\bpointer\b", lhs_low))
         has_opt = bool(re.search(r"\boptional\b", lhs_low))
         is_derived = bool(re.match(r"^\s*(?:type|class)\s*\(", lhs_low))
+        lhs_has_dim = bool(re.search(r"\bdimension\s*\(", lhs_low))
         lhs_assumed = bool(re.search(r"\bdimension\s*\([^)]*\*\s*\)", lhs_low))
         for item in split_top_level(rhs, ","):
             # Strip initialization `= ...` or `=> ...`
             item_no_init = split_top_level(item, "=")[0].strip()
-            vm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\((.*)\))?$", item_no_init)
+            vm = re.match(
+                r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\((.*)\))?(?:\s*\*\s*\w+)?$",
+                item_no_init,
+            )
             if not vm:
                 continue
             vname = vm.group(1).lower()
             dims = vm.group(2) or ""
+            proc.declared_vars.add(vname)
+            if lhs_has_dim or bool(dims.strip()):
+                proc.array_vars.add(vname)
             if has_alloc:
                 proc.allocatable_vars.add(vname)
             if has_ptr:
@@ -471,8 +480,116 @@ def scan_var_attrs_in_decl(code: str, proc: ProcSpan) -> None:
         if dm:
             for item in split_top_level(dm.group(1), ","):
                 vm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", item.strip())
-                if vm and re.search(r"(?:^|,)\s*\*\s*$", vm.group(2)):
-                    proc.assumed_size_vars.add(vm.group(1).lower())
+                if vm:
+                    proc.array_vars.add(vm.group(1).lower())
+                    if re.search(r"(?:^|,)\s*\*\s*$", vm.group(2)):
+                        proc.assumed_size_vars.add(vm.group(1).lower())
+
+
+def collect_module_var_attrs(stmts: Sequence[LogicalStmt]) -> ProcSpan:
+    """Collect module-level variable attributes (outside procedures/types/interfaces)."""
+    mod_bag = ProcSpan(
+        kind="module",
+        name="",
+        header_start=0,
+        header_end=0,
+        end_stmt_start=0,
+        end_stmt_end=0,
+        is_pure_or_elem=False,
+        pp_branch=(),
+    )
+    interface_depth = 0
+    typedef_depth = 0
+    enum_depth = 0
+    proc_depth = 0
+    for st in stmts:
+        if st.kind != "stmt":
+            continue
+        code = st.code
+        if INTERFACE_START_RE.match(code):
+            interface_depth += 1
+            continue
+        if INTERFACE_END_RE.match(code):
+            interface_depth = max(0, interface_depth - 1)
+            continue
+        if interface_depth > 0:
+            continue
+        if TYPE_DEF_START_RE.match(code):
+            typedef_depth += 1
+            continue
+        if TYPE_DEF_END_RE.match(code):
+            typedef_depth = max(0, typedef_depth - 1)
+            continue
+        if ENUM_START_RE.match(code):
+            enum_depth += 1
+            continue
+        if ENUM_END_RE.match(code):
+            enum_depth = max(0, enum_depth - 1)
+            continue
+        if typedef_depth > 0 or enum_depth > 0:
+            continue
+        if PROC_HEADER_RE.match(code):
+            proc_depth += 1
+            continue
+        if proc_depth > 0:
+            if END_PROC_RE.match(code):
+                proc_depth = max(0, proc_depth - 1)
+            continue
+        if SPEC_STMT_RE.match(code):
+            scan_var_attrs_in_decl(code, mod_bag)
+    return mod_bag
+
+
+def has_subscripted_struct_access(
+    stmts: Sequence[LogicalStmt], proc: ProcSpan, root_var: str
+) -> bool:
+    """Return True if `proc` accesses `root_var(...)%` (array of derived types)."""
+    pat = re.compile(rf"\b{re.escape(root_var)}\s*\(", re.IGNORECASE)
+    body_end = proc.contains_line or proc.end_stmt_start
+    for st in stmts:
+        if st.kind != "stmt":
+            continue
+        if st.start_line <= proc.header_end or st.start_line >= body_end:
+            continue
+        code = st.code
+        n = len(code)
+        for m in pat.finditer(code):
+            idx = m.end() - 1
+            depth = 0
+            in_s = False
+            in_d = False
+            while idx < n:
+                c = code[idx]
+                if in_s:
+                    if c == "'":
+                        if idx + 1 < n and code[idx + 1] == "'":
+                            idx += 2
+                            continue
+                        in_s = False
+                elif in_d:
+                    if c == '"':
+                        if idx + 1 < n and code[idx + 1] == '"':
+                            idx += 2
+                            continue
+                        in_d = False
+                else:
+                    if c == "'":
+                        in_s = True
+                    elif c == '"':
+                        in_d = True
+                    elif c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                        if depth == 0:
+                            j = idx + 1
+                            while j < n and code[j].isspace():
+                                j += 1
+                            if j < n and code[j] == "%":
+                                return True
+                            break
+                idx += 1
+    return False
 
 
 def find_procedures(stmts: Sequence[LogicalStmt]) -> List[ProcSpan]:
@@ -657,34 +774,71 @@ def build_arg_hook_lines(
     slot: int,
     acc: dict,
     proc: ProcSpan,
+    mod_vars: ProcSpan,
+    stmts: Sequence[LogicalStmt],
     indent: str,
     enable_map_probes: bool,
 ) -> List[str]:
     """Emit guarded Fortran calls to fua_rt_arg / fua_rt_arg_ptr (+ optional map probe)."""
     expr = acc["local_expr"]
+    has_comp = "%" in expr
     root_var = expr.split("%", 1)[0].lower()
     elem_bytes = int(acc.get("elem_bytes", 0) or 0)
     rank = int(acc.get("rank", 0) or 0)
-    is_alloc = bool(acc.get("is_allocatable")) or (
-        "%" not in expr and root_var in proc.allocatable_vars
-    )
-    is_ptr = bool(acc.get("is_pointer")) or (
-        "%" not in expr and root_var in proc.pointer_vars
-    )
+
+    # Fortran C618 (Intel #6159): a component cannot be an array if the
+    # encompassing structure is also an array (e.g. `sendbuf(p)%buf` cannot be
+    # referenced as standalone `sendbuf%buf`).
+    if has_comp:
+        if (
+            root_var in proc.array_vars
+            or (root_var not in proc.declared_vars and root_var in mod_vars.array_vars)
+            or has_subscripted_struct_access(stmts, proc, root_var)
+        ):
+            return []
+
+    is_alloc = bool(acc.get("is_allocatable"))
+    is_ptr = bool(acc.get("is_pointer"))
     is_opt = bool(acc.get("is_optional")) or (
-        "%" not in expr and root_var in proc.optional_vars
+        not has_comp and root_var in proc.optional_vars
     )
     is_assumed = bool(acc.get("is_assumed_size")) or (
-        "%" not in expr and root_var in proc.assumed_size_vars
+        not has_comp and root_var in proc.assumed_size_vars
     )
     is_map = bool(acc.get("is_map")) and bool(acc.get("is_integer"))
 
+    # Reconcile allocatable vs pointer using in-file declarations so we NEVER
+    # emit `allocated()` on a pointer or non-allocatable dummy/local variable.
+    if not has_comp:
+        if root_var in proc.declared_vars:
+            is_alloc = root_var in proc.allocatable_vars
+            is_ptr = root_var in proc.pointer_vars
+        elif root_var in mod_vars.declared_vars:
+            is_alloc = root_var in mod_vars.allocatable_vars
+            is_ptr = root_var in mod_vars.pointer_vars
+        elif is_alloc and is_ptr:
+            # Older codebase_map.json could set both when a pointer aliased an
+            # allocatable target; the in-scope entity is the pointer.
+            is_alloc = False
+    elif is_alloc and is_ptr:
+        is_alloc = False
+
     # Build nested guards (NEVER join present/allocated/associated with `.and.` in Fortran!)
     guards: List[str] = []
-    if is_opt and "%" not in expr:
+    if is_opt and not has_comp:
         guards.append(f"present({expr})")
-    elif "%" in expr and root_var in proc.optional_vars:
+    elif has_comp and root_var in proc.optional_vars:
         guards.append(f"present({root_var})")
+    if has_comp:
+        # Guard an allocatable/pointer parent struct before inspecting `root%comp`
+        if root_var in proc.pointer_vars or (
+            root_var not in proc.declared_vars and root_var in mod_vars.pointer_vars
+        ):
+            guards.append(f"associated({root_var})")
+        elif root_var in proc.allocatable_vars or (
+            root_var not in proc.declared_vars and root_var in mod_vars.allocatable_vars
+        ):
+            guards.append(f"allocated({root_var})")
     if is_alloc:
         guards.append(f"allocated({expr})")
     elif is_ptr:
@@ -903,6 +1057,7 @@ def instrument_file(
         return False
 
     stmts = parse_free_form_statements(orig_lines)
+    mod_vars = collect_module_var_attrs(stmts)
     procs = find_procedures(stmts)
     if not procs:
         for lp in file_loops:
@@ -1037,7 +1192,7 @@ def instrument_file(
             for acc in deduped:
                 slot = len(arg_metas)
                 hook_lines = build_arg_hook_lines(
-                    loop_idx, slot, acc, proc, indent, enable_map_probes
+                    loop_idx, slot, acc, proc, mod_vars, stmts, indent, enable_map_probes
                 )
                 if not hook_lines:
                     continue
