@@ -121,6 +121,7 @@ class ProcSpan:
     allocatable_vars: Set[str] = dataclasses.field(default_factory=set)
     pointer_vars: Set[str] = dataclasses.field(default_factory=set)
     optional_vars: Set[str] = dataclasses.field(default_factory=set)
+    derived_vars: Set[str] = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass
@@ -433,6 +434,7 @@ def scan_var_attrs_in_decl(code: str, proc: ProcSpan) -> None:
         has_alloc = "allocatable" in lhs_low
         has_ptr = bool(re.search(r"\bpointer\b", lhs_low))
         has_opt = bool(re.search(r"\boptional\b", lhs_low))
+        is_derived = bool(re.match(r"^\s*(?:type|class)\s*\(", lhs_low))
         lhs_assumed = bool(re.search(r"\bdimension\s*\([^)]*\*\s*\)", lhs_low))
         for item in split_top_level(rhs, ","):
             # Strip initialization `= ...` or `=> ...`
@@ -448,6 +450,8 @@ def scan_var_attrs_in_decl(code: str, proc: ProcSpan) -> None:
                 proc.pointer_vars.add(vname)
             if has_opt:
                 proc.optional_vars.add(vname)
+            if is_derived:
+                proc.derived_vars.add(vname)
             if lhs_assumed or re.search(r"(?:^|,)\s*\*\s*$", dims):
                 proc.assumed_size_vars.add(vname)
     else:
@@ -689,15 +693,23 @@ def build_arg_hook_lines(
     inner_lines: List[str] = []
     cur_ind = indent + "  " * len(guards)
     if is_assumed:
+        # Assumed-size arrays use typed generic overloads in fua_rt_arg_ptr
+        # (ranks 1..4 for real/integer/complex/logical) — zero loc()/int() in user scope.
+        if "%" in expr or root_var in proc.derived_vars or rank > 4:
+            return []
         stmt = (
             f"call fua_rt_arg_ptr({loop_idx}_fua_rt_i4, {slot}_fua_rt_i4, "
-            f"int(loc({expr}), fua_rt_ptr), {elem_bytes}_fua_rt_i4)"
+            f"{expr}, {elem_bytes}_fua_rt_i4)"
         )
     else:
+        # Normal arrays (ranks 0..7, intrinsic/OOP derived/CLASS) pass directly
+        # to assumed-shape `class(*)` overloads in fua_rt_arg — zero loc()/shape()/int()
+        # in user scope and zero `type(*)` restrictions!
+        if rank > 7:
+            return []
         stmt = (
             f"call fua_rt_arg({loop_idx}_fua_rt_i4, {slot}_fua_rt_i4, "
-            f"int(loc({expr}), fua_rt_ptr), shape({expr}, kind=fua_rt_i8), "
-            f"{elem_bytes}_fua_rt_i4)"
+            f"{expr}, {elem_bytes}_fua_rt_i4)"
         )
     inner_lines.extend(wrap_fortran_stmt(stmt, cur_ind))
 
@@ -1015,15 +1027,20 @@ def instrument_file(
         enter_lines: List[str] = []
         enter_stmt = (
             f"call fua_rt_loop_enter({loop_idx}_fua_rt_i4, "
-            f"int(({lb}), fua_rt_i8), int(({ub}), fua_rt_i8), "
-            f"int(({step}), fua_rt_i8))"
+            f"fua_rt_i8_v({lb}), fua_rt_i8_v({ub}), fua_rt_i8_v({step}))"
         )
         enter_lines.extend(wrap_fortran_stmt(enter_stmt, indent))
 
         arg_metas: List[dict] = []
         if enable_arg_hooks:
             deduped = dedup_accesses_for_loop(lp.accesses)
-            for slot, acc in enumerate(deduped):
+            for acc in deduped:
+                slot = len(arg_metas)
+                hook_lines = build_arg_hook_lines(
+                    loop_idx, slot, acc, proc, indent, enable_map_probes
+                )
+                if not hook_lines:
+                    continue
                 arg_metas.append(
                     {
                         "slot": slot,
@@ -1034,11 +1051,7 @@ def instrument_file(
                         and bool(acc.get("is_integer")),
                     }
                 )
-                enter_lines.extend(
-                    build_arg_hook_lines(
-                        loop_idx, slot, acc, proc, indent, enable_map_probes
-                    )
-                )
+                enter_lines.extend(hook_lines)
 
         insert_before.setdefault(entry_line, []).extend(enter_lines)
 
@@ -1088,7 +1101,7 @@ def instrument_file(
     # Insert `use fua_rt_mod, only: ...` (and optional proc enter/exit hooks)
     # into each touched procedure.
     use_lines_template = (
-        "use fua_rt_mod, only: fua_rt_i4, fua_rt_i8, fua_rt_ptr, &\n"
+        "use fua_rt_mod, only: fua_rt_i4, fua_rt_i8, fua_rt_ptr, fua_rt_i8_v, &\n"
         "  fua_rt_loop_enter, fua_rt_loop_exit, fua_rt_arg, fua_rt_arg_ptr, &\n"
         "  fua_rt_proc_enter, fua_rt_proc_exit, &\n"
         "  fua_rt_should_probe_map, fua_rt_probe_map\n"

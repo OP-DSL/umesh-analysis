@@ -1,15 +1,22 @@
-!===-- fua_rt_mod.f90 - Portable Fortran interface to libfua_rt -----------===!
+!===-- fua_rt_mod.F90 - Portable Fortran interface to libfua_rt -----------===!
 !
 ! Works with Intel ifort/ifx, Cray ftn, GNU gfortran, and LLVM flang.
 ! Uses explicit c_int32_t / c_int64_t kinds everywhere so user code compiled
 ! with -i8 / -r8 / -fdefault-integer-8 matches the C ABI cleanly.
-! Pure Fortran 2003 (no `type(*)` / assumed-rank required, so derived types
-! with type-bound procedures, finalizers, type parameters, and polymorphic
-! CLASS arrays all work cleanly without compiler error #8894).
+!
+! Design guarantees:
+!   - Zero `type(*)` / assumed-rank usage (avoids Fortran C711 / Intel #8894
+!     on derived types with type-bound procedures, FINAL, PDTs, or CLASS).
+!   - Zero calls to `loc()`, `shape()`, or `int()` at instrumented user call
+!     sites, so user variables/arrays named `loc`, `shape`, or `int` never
+!     shadow Fortran intrinsics (avoids Intel #6365 / #6634).
+!   - Zero array copy-in (assumed-shape `class(*)` and assumed-size dummies).
 !===-----------------------------------------------------------------------===!
 
 module fua_rt_mod
-  use iso_c_binding, only: c_int32_t, c_int64_t, c_intptr_t
+  use iso_c_binding, only: &
+      c_int8_t, c_int16_t, c_int32_t, c_int64_t, c_intptr_t, &
+      c_float, c_double, c_float_complex, c_double_complex
   implicit none
   private
 
@@ -17,6 +24,7 @@ module fua_rt_mod
   integer, parameter, public :: fua_rt_i8 = c_int64_t
   integer, parameter, public :: fua_rt_ptr = c_intptr_t
 
+  public :: fua_rt_i8_v
   public :: fua_rt_loop_enter
   public :: fua_rt_loop_exit
   public :: fua_rt_arg
@@ -93,6 +101,67 @@ module fua_rt_mod
     end subroutine fua_rt_dump_now
   end interface
 
+  ! Convert any scalar loop bound to c_int64_t without calling `int(...)` in
+  ! user scope (avoids collisions when user code defines a variable `int`).
+  interface fua_rt_i8_v
+    module procedure fua_rt_i8_v_i1
+    module procedure fua_rt_i8_v_i2
+    module procedure fua_rt_i8_v_i4
+    module procedure fua_rt_i8_v_i8
+    module procedure fua_rt_i8_v_r4
+    module procedure fua_rt_i8_v_r8
+  end interface fua_rt_i8_v
+
+  ! Record pointer + shape for any normal array (ranks 0..7, any intrinsic,
+  ! derived type with TBP/FINAL/PDT, or polymorphic CLASS), with zero copy-in
+  ! and zero `loc`/`shape`/`int` calls at the user call site.
+  interface fua_rt_arg
+    module procedure fua_rt_arg_0d
+    module procedure fua_rt_arg_1d
+    module procedure fua_rt_arg_2d
+    module procedure fua_rt_arg_3d
+    module procedure fua_rt_arg_4d
+    module procedure fua_rt_arg_5d
+    module procedure fua_rt_arg_6d
+    module procedure fua_rt_arg_7d
+  end interface fua_rt_arg
+
+  ! Pointer-only variants for assumed-size dummy arrays (`dimension(*)`) where
+  ! `shape()` and assumed-shape passing are disallowed.
+  interface fua_rt_arg_ptr
+    module procedure fua_rt_arg_ptr_raw
+    module procedure fua_rt_arg_ptr_r8_1d
+    module procedure fua_rt_arg_ptr_r8_2d
+    module procedure fua_rt_arg_ptr_r8_3d
+    module procedure fua_rt_arg_ptr_r8_4d
+    module procedure fua_rt_arg_ptr_r4_1d
+    module procedure fua_rt_arg_ptr_r4_2d
+    module procedure fua_rt_arg_ptr_r4_3d
+    module procedure fua_rt_arg_ptr_r4_4d
+    module procedure fua_rt_arg_ptr_i4_1d
+    module procedure fua_rt_arg_ptr_i4_2d
+    module procedure fua_rt_arg_ptr_i4_3d
+    module procedure fua_rt_arg_ptr_i4_4d
+    module procedure fua_rt_arg_ptr_i8_1d
+    module procedure fua_rt_arg_ptr_i8_2d
+    module procedure fua_rt_arg_ptr_i8_3d
+    module procedure fua_rt_arg_ptr_i8_4d
+    module procedure fua_rt_arg_ptr_i2_1d
+    module procedure fua_rt_arg_ptr_i2_2d
+    module procedure fua_rt_arg_ptr_i1_1d
+    module procedure fua_rt_arg_ptr_i1_2d
+    module procedure fua_rt_arg_ptr_c8_1d
+    module procedure fua_rt_arg_ptr_c8_2d
+    module procedure fua_rt_arg_ptr_c8_3d
+    module procedure fua_rt_arg_ptr_c4_1d
+    module procedure fua_rt_arg_ptr_c4_2d
+    module procedure fua_rt_arg_ptr_c4_3d
+    module procedure fua_rt_arg_ptr_l4_1d
+    module procedure fua_rt_arg_ptr_l4_2d
+    module procedure fua_rt_arg_ptr_l8_1d
+    module procedure fua_rt_arg_ptr_l8_2d
+  end interface fua_rt_arg_ptr
+
   interface fua_rt_probe_map
     module procedure fua_rt_probe_map_i4_1d
     module procedure fua_rt_probe_map_i4_2d
@@ -102,47 +171,567 @@ module fua_rt_mod
 
 contains
 
-  ! Record pointer + shape for any normal array (intrinsic, derived type with
-  ! type-bound procedures / finalizers / type parameters, polymorphic CLASS,
-  ! allocatable, pointer, assumed-shape, explicit-shape, component).
-  ! Caller passes `shape(expr, kind=fua_rt_i8)` so we never use `type(*)`
-  ! (avoiding Fortran C711 / Intel error #8894) and incur zero array copy-in.
-  subroutine fua_rt_arg(loop_idx, slot, base_addr, shp, elem_bytes)
-    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
-    integer(c_intptr_t), intent(in) :: base_addr
-    integer(c_int64_t), intent(in) :: shp(:)
-    integer(c_int64_t) :: dims(15), nelem
-    integer(c_int32_t) :: rk, d
-    rk = int(size(shp), c_int32_t)
-    if (rk > 15_c_int32_t) rk = 15_c_int32_t
-    dims = 0_c_int64_t
-    if (rk > 0_c_int32_t) then
-      dims(1:rk) = shp(1:rk)
-      nelem = 1_c_int64_t
-      do d = 1_c_int32_t, rk
-        if (dims(d) <= 0_c_int64_t) then
-          nelem = -1_c_int64_t
-          exit
-        end if
-        nelem = nelem * dims(d)
-      end do
-    else
-      nelem = 1_c_int64_t
-    end if
-    call fua_rt_record_arg_c(loop_idx, slot, base_addr, nelem, elem_bytes, &
-                             rk, dims)
-  end subroutine fua_rt_arg
+  pure function fua_rt_i8_v_i1(x) result(r)
+    integer(c_int8_t), intent(in) :: x
+    integer(c_int64_t) :: r
+    r = int(x, c_int64_t)
+  end function fua_rt_i8_v_i1
 
-  ! Pointer-only variant for assumed-size dummy arrays (`dimension(*)`)
-  ! where calling Fortran `shape()` is disallowed.
-  subroutine fua_rt_arg_ptr(loop_idx, slot, base_addr, elem_bytes)
+  pure function fua_rt_i8_v_i2(x) result(r)
+    integer(c_int16_t), intent(in) :: x
+    integer(c_int64_t) :: r
+    r = int(x, c_int64_t)
+  end function fua_rt_i8_v_i2
+
+  pure function fua_rt_i8_v_i4(x) result(r)
+    integer(c_int32_t), intent(in) :: x
+    integer(c_int64_t) :: r
+    r = int(x, c_int64_t)
+  end function fua_rt_i8_v_i4
+
+  pure function fua_rt_i8_v_i8(x) result(r)
+    integer(c_int64_t), intent(in) :: x
+    integer(c_int64_t) :: r
+    r = x
+  end function fua_rt_i8_v_i8
+
+  pure function fua_rt_i8_v_r4(x) result(r)
+    real(c_float), intent(in) :: x
+    integer(c_int64_t) :: r
+    r = int(x, c_int64_t)
+  end function fua_rt_i8_v_r4
+
+  pure function fua_rt_i8_v_r8(x) result(r)
+    real(c_double), intent(in) :: x
+    integer(c_int64_t) :: r
+    r = int(x, c_int64_t)
+  end function fua_rt_i8_v_r8
+
+  subroutine fua_rt_compute_nelem(rk, dims, nelem)
+    integer(c_int32_t), intent(in) :: rk
+    integer(c_int64_t), intent(in) :: dims(15)
+    integer(c_int64_t), intent(out) :: nelem
+    integer(c_int32_t) :: d
+    nelem = 1_c_int64_t
+    do d = 1_c_int32_t, rk
+      if (dims(d) <= 0_c_int64_t) then
+        nelem = -1_c_int64_t
+        return
+      end if
+      nelem = nelem * dims(d)
+    end do
+  end subroutine fua_rt_compute_nelem
+
+  subroutine fua_rt_arg_0d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a
+    integer(c_int64_t) :: dims(15)
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    select type (a)
+    type is (real(c_double))
+      addr = int(loc(a), c_intptr_t)
+    type is (real(c_float))
+      addr = int(loc(a), c_intptr_t)
+    type is (integer(c_int32_t))
+      addr = int(loc(a), c_intptr_t)
+    type is (integer(c_int64_t))
+      addr = int(loc(a), c_intptr_t)
+    type is (integer(c_int16_t))
+      addr = int(loc(a), c_intptr_t)
+    type is (integer(c_int8_t))
+      addr = int(loc(a), c_intptr_t)
+    type is (complex(c_double_complex))
+      addr = int(loc(a), c_intptr_t)
+    type is (complex(c_float_complex))
+      addr = int(loc(a), c_intptr_t)
+    type is (logical(4))
+      addr = int(loc(a), c_intptr_t)
+    type is (logical(8))
+      addr = int(loc(a), c_intptr_t)
+    type is (character(*))
+      addr = int(loc(a), c_intptr_t)
+    class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+      addr = int(loc(a), c_intptr_t)
+#else
+      addr = 0_c_intptr_t
+#endif
+    end select
+    call fua_rt_record_arg_c(loop_idx, slot, addr, 1_c_int64_t, elem_bytes, &
+                             0_c_int32_t, dims)
+  end subroutine fua_rt_arg_0d
+
+  subroutine fua_rt_arg_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a(:)
+    integer(c_int64_t) :: dims(15), nelem
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    dims(1:1) = shape(a, kind=c_int64_t)
+    call fua_rt_compute_nelem(1_c_int32_t, dims, nelem)
+    addr = 0_c_intptr_t
+    if (nelem > 0_c_int64_t) then
+      select type (a)
+      type is (real(c_double))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (real(c_float))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (integer(c_int32_t))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (integer(c_int64_t))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (integer(c_int16_t))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (integer(c_int8_t))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (complex(c_double_complex))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (complex(c_float_complex))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (logical(4))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (logical(8))
+        addr = int(loc(a(1)), c_intptr_t)
+      type is (character(*))
+        addr = int(loc(a(1)), c_intptr_t)
+      class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+        addr = int(loc(a(1)), c_intptr_t)
+#endif
+      end select
+    end if
+    call fua_rt_record_arg_c(loop_idx, slot, addr, nelem, elem_bytes, &
+                             1_c_int32_t, dims)
+  end subroutine fua_rt_arg_1d
+
+  subroutine fua_rt_arg_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a(:,:)
+    integer(c_int64_t) :: dims(15), nelem
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    dims(1:2) = shape(a, kind=c_int64_t)
+    call fua_rt_compute_nelem(2_c_int32_t, dims, nelem)
+    addr = 0_c_intptr_t
+    if (nelem > 0_c_int64_t) then
+      select type (a)
+      type is (real(c_double))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (real(c_float))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (integer(c_int32_t))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (integer(c_int64_t))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (integer(c_int16_t))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (integer(c_int8_t))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (complex(c_double_complex))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (complex(c_float_complex))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (logical(4))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (logical(8))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      type is (character(*))
+        addr = int(loc(a(1,1)), c_intptr_t)
+      class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+        addr = int(loc(a(1,1)), c_intptr_t)
+#endif
+      end select
+    end if
+    call fua_rt_record_arg_c(loop_idx, slot, addr, nelem, elem_bytes, &
+                             2_c_int32_t, dims)
+  end subroutine fua_rt_arg_2d
+
+  subroutine fua_rt_arg_3d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a(:,:,:)
+    integer(c_int64_t) :: dims(15), nelem
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    dims(1:3) = shape(a, kind=c_int64_t)
+    call fua_rt_compute_nelem(3_c_int32_t, dims, nelem)
+    addr = 0_c_intptr_t
+    if (nelem > 0_c_int64_t) then
+      select type (a)
+      type is (real(c_double))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (real(c_float))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (integer(c_int32_t))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (integer(c_int64_t))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (integer(c_int16_t))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (integer(c_int8_t))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (complex(c_double_complex))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (complex(c_float_complex))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (logical(4))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (logical(8))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      type is (character(*))
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+      class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+        addr = int(loc(a(1,1,1)), c_intptr_t)
+#endif
+      end select
+    end if
+    call fua_rt_record_arg_c(loop_idx, slot, addr, nelem, elem_bytes, &
+                             3_c_int32_t, dims)
+  end subroutine fua_rt_arg_3d
+
+  subroutine fua_rt_arg_4d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a(:,:,:,:)
+    integer(c_int64_t) :: dims(15), nelem
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    dims(1:4) = shape(a, kind=c_int64_t)
+    call fua_rt_compute_nelem(4_c_int32_t, dims, nelem)
+    addr = 0_c_intptr_t
+    if (nelem > 0_c_int64_t) then
+      select type (a)
+      type is (real(c_double))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (real(c_float))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (integer(c_int32_t))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (integer(c_int64_t))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (integer(c_int16_t))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (integer(c_int8_t))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (complex(c_double_complex))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (complex(c_float_complex))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (logical(4))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (logical(8))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      type is (character(*))
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+      class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+        addr = int(loc(a(1,1,1,1)), c_intptr_t)
+#endif
+      end select
+    end if
+    call fua_rt_record_arg_c(loop_idx, slot, addr, nelem, elem_bytes, &
+                             4_c_int32_t, dims)
+  end subroutine fua_rt_arg_4d
+
+  subroutine fua_rt_arg_5d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a(:,:,:,:,:)
+    integer(c_int64_t) :: dims(15), nelem
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    dims(1:5) = shape(a, kind=c_int64_t)
+    call fua_rt_compute_nelem(5_c_int32_t, dims, nelem)
+    addr = 0_c_intptr_t
+    if (nelem > 0_c_int64_t) then
+      select type (a)
+      type is (real(c_double))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (real(c_float))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int32_t))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int64_t))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int16_t))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int8_t))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (complex(c_double_complex))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (complex(c_float_complex))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (logical(4))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (logical(8))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      type is (character(*))
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+      class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+        addr = int(loc(a(1,1,1,1,1)), c_intptr_t)
+#endif
+      end select
+    end if
+    call fua_rt_record_arg_c(loop_idx, slot, addr, nelem, elem_bytes, &
+                             5_c_int32_t, dims)
+  end subroutine fua_rt_arg_5d
+
+  subroutine fua_rt_arg_6d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a(:,:,:,:,:,:)
+    integer(c_int64_t) :: dims(15), nelem
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    dims(1:6) = shape(a, kind=c_int64_t)
+    call fua_rt_compute_nelem(6_c_int32_t, dims, nelem)
+    addr = 0_c_intptr_t
+    if (nelem > 0_c_int64_t) then
+      select type (a)
+      type is (real(c_double))
+        addr = int(loc(a(1,1,1,1,1,1)), c_intptr_t)
+      type is (real(c_float))
+        addr = int(loc(a(1,1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int32_t))
+        addr = int(loc(a(1,1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int64_t))
+        addr = int(loc(a(1,1,1,1,1,1)), c_intptr_t)
+      type is (complex(c_double_complex))
+        addr = int(loc(a(1,1,1,1,1,1)), c_intptr_t)
+      type is (complex(c_float_complex))
+        addr = int(loc(a(1,1,1,1,1,1)), c_intptr_t)
+      class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+        addr = int(loc(a(1,1,1,1,1,1)), c_intptr_t)
+#endif
+      end select
+    end if
+    call fua_rt_record_arg_c(loop_idx, slot, addr, nelem, elem_bytes, &
+                             6_c_int32_t, dims)
+  end subroutine fua_rt_arg_6d
+
+  subroutine fua_rt_arg_7d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    class(*), intent(in) :: a(:,:,:,:,:,:,:)
+    integer(c_int64_t) :: dims(15), nelem
+    integer(c_intptr_t) :: addr
+    dims = 0_c_int64_t
+    dims(1:7) = shape(a, kind=c_int64_t)
+    call fua_rt_compute_nelem(7_c_int32_t, dims, nelem)
+    addr = 0_c_intptr_t
+    if (nelem > 0_c_int64_t) then
+      select type (a)
+      type is (real(c_double))
+        addr = int(loc(a(1,1,1,1,1,1,1)), c_intptr_t)
+      type is (real(c_float))
+        addr = int(loc(a(1,1,1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int32_t))
+        addr = int(loc(a(1,1,1,1,1,1,1)), c_intptr_t)
+      type is (integer(c_int64_t))
+        addr = int(loc(a(1,1,1,1,1,1,1)), c_intptr_t)
+      type is (complex(c_double_complex))
+        addr = int(loc(a(1,1,1,1,1,1,1)), c_intptr_t)
+      type is (complex(c_float_complex))
+        addr = int(loc(a(1,1,1,1,1,1,1)), c_intptr_t)
+      class default
+#ifndef FUA_RT_NO_CLASS_DEFAULT_LOC
+        addr = int(loc(a(1,1,1,1,1,1,1)), c_intptr_t)
+#endif
+      end select
+    end if
+    call fua_rt_record_arg_c(loop_idx, slot, addr, nelem, elem_bytes, &
+                             7_c_int32_t, dims)
+  end subroutine fua_rt_arg_7d
+
+  ! Assumed-size pointer-only helpers
+  subroutine fua_rt_arg_ptr_raw(loop_idx, slot, base_addr, elem_bytes)
     integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
     integer(c_intptr_t), intent(in) :: base_addr
     integer(c_int64_t) :: dims(1)
     dims(1) = -1_c_int64_t
     call fua_rt_record_arg_c(loop_idx, slot, base_addr, -1_c_int64_t, &
                              elem_bytes, 0_c_int32_t, dims)
-  end subroutine fua_rt_arg_ptr
+  end subroutine fua_rt_arg_ptr_raw
+
+  subroutine fua_rt_arg_ptr_r8_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_double), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r8_1d
+
+  subroutine fua_rt_arg_ptr_r8_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_double), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r8_2d
+
+  subroutine fua_rt_arg_ptr_r8_3d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_double), intent(in) :: a(1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r8_3d
+
+  subroutine fua_rt_arg_ptr_r8_4d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_double), intent(in) :: a(1,1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r8_4d
+
+  subroutine fua_rt_arg_ptr_r4_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_float), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r4_1d
+
+  subroutine fua_rt_arg_ptr_r4_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_float), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r4_2d
+
+  subroutine fua_rt_arg_ptr_r4_3d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_float), intent(in) :: a(1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r4_3d
+
+  subroutine fua_rt_arg_ptr_r4_4d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    real(c_float), intent(in) :: a(1,1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_r4_4d
+
+  subroutine fua_rt_arg_ptr_i4_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int32_t), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i4_1d
+
+  subroutine fua_rt_arg_ptr_i4_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int32_t), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i4_2d
+
+  subroutine fua_rt_arg_ptr_i4_3d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int32_t), intent(in) :: a(1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i4_3d
+
+  subroutine fua_rt_arg_ptr_i4_4d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int32_t), intent(in) :: a(1,1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i4_4d
+
+  subroutine fua_rt_arg_ptr_i8_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int64_t), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i8_1d
+
+  subroutine fua_rt_arg_ptr_i8_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int64_t), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i8_2d
+
+  subroutine fua_rt_arg_ptr_i8_3d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int64_t), intent(in) :: a(1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i8_3d
+
+  subroutine fua_rt_arg_ptr_i8_4d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int64_t), intent(in) :: a(1,1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i8_4d
+
+  subroutine fua_rt_arg_ptr_i2_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int16_t), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i2_1d
+
+  subroutine fua_rt_arg_ptr_i2_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int16_t), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i2_2d
+
+  subroutine fua_rt_arg_ptr_i1_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int8_t), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i1_1d
+
+  subroutine fua_rt_arg_ptr_i1_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    integer(c_int8_t), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_i1_2d
+
+  subroutine fua_rt_arg_ptr_c8_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    complex(c_double_complex), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_c8_1d
+
+  subroutine fua_rt_arg_ptr_c8_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    complex(c_double_complex), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_c8_2d
+
+  subroutine fua_rt_arg_ptr_c8_3d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    complex(c_double_complex), intent(in) :: a(1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_c8_3d
+
+  subroutine fua_rt_arg_ptr_c4_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    complex(c_float_complex), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_c4_1d
+
+  subroutine fua_rt_arg_ptr_c4_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    complex(c_float_complex), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_c4_2d
+
+  subroutine fua_rt_arg_ptr_c4_3d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    complex(c_float_complex), intent(in) :: a(1,1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_c4_3d
+
+  subroutine fua_rt_arg_ptr_l4_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    logical(4), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_l4_1d
+
+  subroutine fua_rt_arg_ptr_l4_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    logical(4), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_l4_2d
+
+  subroutine fua_rt_arg_ptr_l8_1d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    logical(8), intent(in) :: a(*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_l8_1d
+
+  subroutine fua_rt_arg_ptr_l8_2d(loop_idx, slot, a, elem_bytes)
+    integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
+    logical(8), intent(in) :: a(1,*)
+    call fua_rt_arg_ptr_raw(loop_idx, slot, int(loc(a(1,1)), c_intptr_t), elem_bytes)
+  end subroutine fua_rt_arg_ptr_l8_2d
 
   subroutine fua_rt_probe_map_i4_1d(loop_idx, slot, a)
     integer(c_int32_t), intent(in) :: loop_idx, slot

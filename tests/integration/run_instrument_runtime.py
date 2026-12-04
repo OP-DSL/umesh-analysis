@@ -126,9 +126,15 @@ contains
     integer, intent(in) :: n_c
     real(8), intent(in) :: vol_in(n_c)
     real(8), intent(inout) :: vol_out(n_c)
+    ! Intentionally shadow Fortran intrinsics `loc`, `shape`, and `int`!
+    real(8) :: loc(4), shape(4)
+    integer :: int(4)
     integer :: i
+    loc = 0.0d0
+    shape = 0.0d0
+    int = 0
     do i = 1, n_c
-      vol_out(i) = vol_in(i) + 1.0d0
+      vol_out(i) = vol_in(i) + 1.0d0 + loc(1) + shape(1) + real(int(1), 8)
     end do
   end subroutine cell_vol_direct
 
@@ -136,9 +142,11 @@ contains
     integer, intent(in) :: n_c
     real(8), intent(in) :: arr_raw(*)
     real(8), intent(inout) :: out_arr(n_c)
+    real(8) :: loc(2)
     integer :: i
+    loc = 0.0d0
     do i = 1, n_c
-      out_arr(i) = out_arr(i) + arr_raw(i) * 0.5d0
+      out_arr(i) = out_arr(i) + arr_raw(i) * 0.5d0 + loc(1)
     end do
   end subroutine assumed_size_kernel
 
@@ -584,8 +592,14 @@ def main() -> int:
         mesh_data_inst = (staged_dir / "src" / "mesh_data.F90").read_text(encoding="utf-8")
         mesh_data_flat = " ".join(mesh_data_inst.replace("&\n", " ").split())
         assert_true(
-            "shape(this%polygons, kind=fua_rt_i8)" in mesh_data_flat,
-            f"OOP derived-type array with TBP+FINAL (this%polygons) instrumented via shape(..., kind=fua_rt_i8)\nFILE:\n{mesh_data_inst}",
+            "call fua_rt_arg(" in mesh_data_flat and "this%polygons" in mesh_data_flat,
+            f"OOP derived-type array with TBP+FINAL (this%polygons) instrumented cleanly via fua_rt_arg\nFILE:\n{mesh_data_inst}",
+        )
+        kernels_inst = (staged_dir / "src" / "kernels.F90").read_text(encoding="utf-8")
+        fua_call_lines = [ln for ln in kernels_inst.splitlines() if "fua_rt_" in ln]
+        assert_true(
+            not any(tok in ln for ln in fua_call_lines for tok in ("loc(", "shape(", "int(")),
+            f"zero loc()/shape()/int() calls emitted in instrumented user scope (immune to shadowed names)\nLINES:\n{fua_call_lines}",
         )
 
         # 3. Compile & run staged copy (default integer kind)
