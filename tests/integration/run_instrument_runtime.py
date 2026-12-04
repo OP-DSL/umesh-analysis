@@ -438,26 +438,66 @@ def main() -> int:
             f"static fua-analyze succeeded\nSTDERR:\n{p_ana1.stderr}",
         )
 
-        # 2. Instrument into FULL staged copy
-        p_inst = subprocess.run(
-            [
-                sys.executable,
-                args.fua_instrument,
-                "--src",
-                str(src_dir),
-                "--map",
-                str(rep_static / "codebase_map.json"),
-                "--out-dir",
-                str(staged_dir),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert_true(
-            p_inst.returncode == 0,
-            f"fua-instrument succeeded\nSTDOUT:\n{p_inst.stdout}\nSTDERR:\n{p_inst.stderr}",
-        )
+        # 2. Instrument into FULL staged copy inside a read-only parent dir
+        #    (simulating Apptainer `--bind $STAGED_DIR:/work/staged` where
+        #    rmdir('/work/staged') raises EROFS/EACCES!)
+        ro_parent = tmp / "ro_work"
+        staged_dir = ro_parent / "staged"
+        staged_dir.mkdir(parents=True)
+        stale_ro_dir = staged_dir / "stale_ro_sub"
+        stale_ro_dir.mkdir()
+        stale_ro_file = stale_ro_dir / "stale.txt"
+        stale_ro_file.write_text("stale content\n", encoding="utf-8")
+        os.chmod(stale_ro_file, 0o444)
+        os.chmod(stale_ro_dir, 0o555)
+        os.chmod(ro_parent, 0o555)
+        try:
+            p_inst_noforce = subprocess.run(
+                [
+                    sys.executable,
+                    args.fua_instrument,
+                    "--src",
+                    str(src_dir),
+                    "--map",
+                    str(rep_static / "codebase_map.json"),
+                    "--out-dir",
+                    str(staged_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert_true(
+                p_inst_noforce.returncode != 0,
+                "fua-instrument refuses non-empty --out-dir without --force",
+            )
+
+            p_inst = subprocess.run(
+                [
+                    sys.executable,
+                    args.fua_instrument,
+                    "--src",
+                    str(src_dir),
+                    "--map",
+                    str(rep_static / "codebase_map.json"),
+                    "--out-dir",
+                    str(staged_dir),
+                    "--force",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert_true(
+                p_inst.returncode == 0,
+                f"fua-instrument --force succeeded on bind-mount-style --out-dir\nSTDOUT:\n{p_inst.stdout}\nSTDERR:\n{p_inst.stderr}",
+            )
+            assert_true(
+                not stale_ro_dir.exists(),
+                "stale read-only subdir cleared inside --out-dir without removing --out-dir itself",
+            )
+        finally:
+            os.chmod(ro_parent, 0o755)
         assert_true(
             (staged_dir / "Makefile").is_file()
             and (staged_dir / "README.txt").is_file()

@@ -1166,6 +1166,109 @@ def instrument_file(
     return True
 
 
+def _rmtree_handle_ro(func, path: str, _exc) -> None:
+    """Make read-only files/dirs (e.g. .git/objects) removable during --force."""
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        if not os.path.islink(path):
+            os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+    except OSError:
+        pass
+    func(path)
+
+
+def clear_directory_contents(directory: Path) -> None:
+    """Remove all entries inside `directory` without removing `directory` itself.
+
+    Keeping `directory` intact is required when `--out-dir` is a container
+    bind-mount point (e.g. Apptainer `--bind $STAGED_DIR:/work/staged`), where
+    `shutil.rmtree(out_root)` fails with EROFS/EBUSY on `rmdir('/work/staged')`.
+    """
+    for child in list(directory.iterdir()):
+        if child.is_symlink() or not child.is_dir():
+            try:
+                child.unlink()
+            except PermissionError:
+                os.chmod(directory, directory.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+                child.unlink()
+        else:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(child, onexc=_rmtree_handle_ro)
+            else:
+                shutil.rmtree(child, onerror=_rmtree_handle_ro)
+
+
+def copy_source_tree(src_root: Path, dst_root: Path, ignore_fn=None) -> None:
+    """Recursively copy `src_root` into `dst_root`, safe for container bind mounts.
+
+    Never removes or calls `copystat` on `dst_root` itself (avoiding EROFS/EPERM
+    on mountpoints and preventing read-only `:ro` source perms from locking the
+    staged tree), while preserving symlinks and executable bits.
+    """
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for cur_src_str, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
+        cur_src = Path(cur_src_str)
+        rel = cur_src.relative_to(src_root)
+        cur_dst = dst_root / rel if str(rel) != "." else dst_root
+
+        names = list(dirnames) + list(filenames)
+        ignored: Set[str] = set(ignore_fn(cur_src_str, names)) if ignore_fn else set()
+
+        kept_dirs: List[str] = []
+        for d in dirnames:
+            if d in ignored:
+                continue
+            s_entry = cur_src / d
+            d_entry = cur_dst / d
+            if s_entry.is_symlink():
+                if d_entry.exists() or d_entry.is_symlink():
+                    d_entry.unlink()
+                os.symlink(os.readlink(s_entry), d_entry)
+            else:
+                d_entry.mkdir(parents=True, exist_ok=True)
+                try:
+                    smode = stat.S_IMODE(s_entry.stat().st_mode)
+                    os.chmod(d_entry, smode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+                except OSError:
+                    pass
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in filenames:
+            if fn in ignored:
+                continue
+            s_file = cur_src / fn
+            d_file = cur_dst / fn
+            if s_file.is_symlink():
+                if d_file.exists() or d_file.is_symlink():
+                    d_file.unlink()
+                os.symlink(os.readlink(s_file), d_file)
+                continue
+            try:
+                st = s_file.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if d_file.exists() or d_file.is_symlink():
+                try:
+                    if not d_file.is_symlink():
+                        os.chmod(d_file, d_file.stat().st_mode | stat.S_IWUSR)
+                    d_file.unlink()
+                except OSError:
+                    pass
+            try:
+                shutil.copy2(s_file, d_file)
+            except OSError:
+                shutil.copyfile(s_file, d_file)
+                try:
+                    os.chmod(d_file, stat.S_IMODE(st.st_mode) | stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="fua-instrument",
@@ -1252,14 +1355,26 @@ def main() -> int:
         )
         return 1
 
-    if out_root.exists():
-        if not args.force:
-            print(
-                f"error: --out-dir '{out_root}' already exists (pass --force to replace)",
-                file=sys.stderr,
-            )
-            return 1
-        shutil.rmtree(out_root)
+    if out_root.exists() or out_root.is_symlink():
+        if out_root.is_dir() and not out_root.is_symlink():
+            if any(out_root.iterdir()):
+                if not args.force:
+                    print(
+                        f"error: --out-dir '{out_root}' is not empty "
+                        f"(pass --force to replace its contents)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                clear_directory_contents(out_root)
+        else:
+            if not args.force:
+                print(
+                    f"error: --out-dir '{out_root}' already exists "
+                    f"(pass --force to replace)",
+                    file=sys.stderr,
+                )
+                return 1
+            out_root.unlink()
 
     runtime_src = locate_runtime_dir()
     cmap = json.loads(map_path.read_text(encoding="utf-8"))
@@ -1278,7 +1393,7 @@ def main() -> int:
         return ignored
 
     print(f"[fua-instrument] Copying full source tree: {src_root} -> {out_root}")
-    shutil.copytree(src_root, out_root, symlinks=True, ignore=copy_ignore)
+    copy_source_tree(src_root, out_root, ignore_fn=copy_ignore)
 
     # Index all copied files (relative POSIX paths + basename lookup)
     all_rel_files: Set[str] = set()
@@ -1409,7 +1524,7 @@ def main() -> int:
 
     # 4. Install runtime/fua_rt + generated fua_rt_table.c into <out-dir>/fua_rt/
     rt_dst = out_root / "fua_rt"
-    shutil.copytree(runtime_src, rt_dst, dirs_exist_ok=True)
+    copy_source_tree(runtime_src, rt_dst)
     table_c = generate_rt_table_c(project_name, instrumented_loops, instrumented_procs)
     (rt_dst / "fua_rt_table.c").write_text(table_c, encoding="utf-8")
 
