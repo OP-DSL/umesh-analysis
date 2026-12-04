@@ -40,6 +40,22 @@ integer, parameter :: FUA_TEST_STEPS = 4
 MESH_DATA_F90 = """\
 module secret_mesh_data
   implicit none
+
+  ! Derived type with BOTH a type-bound procedure and a FINAL subroutine
+  ! (Fortran C711 / Intel error #8894 forbids passing this to `type(*)`!).
+  type :: poly_item_t
+    real(8) :: area = 0.0d0
+  contains
+    procedure :: bump_area => poly_bump_area
+    final :: poly_finalize
+  end type poly_item_t
+
+  type :: poly_holder_t
+    type(poly_item_t), allocatable :: polygons(:)
+  contains
+    procedure :: update_polygons => holder_update_polygons
+  end type poly_holder_t
+
   integer :: n_nodes, n_cells, n_edges
   real(8), allocatable, target :: node_x(:)
   real(8), allocatable, target :: cell_vol(:)
@@ -50,6 +66,29 @@ module secret_mesh_data
   real(8), pointer :: p_vol(:) => null()
   integer, allocatable :: edge_nodes(:,:)
   integer, allocatable :: cell_perm(:)
+
+contains
+
+  subroutine poly_bump_area(self, delta)
+    class(poly_item_t), intent(inout) :: self
+    real(8), intent(in) :: delta
+    self%area = self%area + delta
+  end subroutine poly_bump_area
+
+  subroutine poly_finalize(self)
+    type(poly_item_t), intent(inout) :: self
+    self%area = 0.0d0
+  end subroutine poly_finalize
+
+  subroutine holder_update_polygons(this, n_c)
+    class(poly_holder_t), intent(inout) :: this
+    integer, intent(in) :: n_c
+    integer :: i
+    do i = 1, n_c
+      call this%polygons(i)%bump_area(cell_vol(i))
+    end do
+  end subroutine holder_update_polygons
+
 end module secret_mesh_data
 """
 
@@ -153,6 +192,7 @@ program secret_cfd_driver
   implicit none
   integer :: i, step, env_len
   character(len=16) :: env_val
+  type(poly_holder_t) :: holder
 
   n_nodes = 64
   n_cells = 100
@@ -163,6 +203,7 @@ program secret_cfd_driver
   allocate(edge_flux(n_edges), edge_nodes(2, n_edges))
   allocate(work_pool(2 * n_cells))
   allocate(cell_perm(n_cells))
+  allocate(holder%polygons(n_cells))
 
   do i = 1, n_nodes
     node_x(i) = real(i, 8)
@@ -189,6 +230,7 @@ program secret_cfd_driver
     call work_pool_touch(2 * n_cells, work_pool)
     call work_slice_kernel(n_cells, work_pool(1:n_cells), work_pool(n_cells+1:2*n_cells))
     call perm_reorder_kernel(n_cells, cell_perm, cell_vol, cell_out)
+    call holder%update_polygons(n_cells)
   end do
 
   env_val = ''
@@ -252,6 +294,26 @@ def compile_and_run_staged(
     assert_true(
         p_rt.returncode == 0,
         f"build_fua_rt.sh succeeded with FC={fc} CC={cc}\nSTDOUT:\n{p_rt.stdout}\nSTDERR:\n{p_rt.stderr}",
+    )
+
+    # Verify fua_rt.h declares NULL (via <stddef.h>) for 0-arg fua_rt_table.c entries
+    null_probe_c = rt_dir / "_fua_null_check.c"
+    null_probe_o = rt_dir / "_fua_null_check.o"
+    null_probe_c.write_text(
+        '#include "fua_rt.h"\n'
+        'const fua_rt_loop_meta_t fua_null_probe = {0, "", "", "", 1, 0, NULL};\n',
+        encoding="utf-8",
+    )
+    p_null = subprocess.run(
+        [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{rt_dir}", "-c", str(null_probe_c), "-o", str(null_probe_o)],
+        capture_output=True,
+        text=True,
+    )
+    null_probe_c.unlink(missing_ok=True)
+    null_probe_o.unlink(missing_ok=True)
+    assert_true(
+        p_null.returncode == 0,
+        f"fua_rt.h compiles strictly with NULL in -std=c11 -Werror\nSTDERR:\n{p_null.stderr}",
     )
 
     build_dir = staged_dir / ("build_i8" if extra_fflags else "build_std")
@@ -518,6 +580,12 @@ def main() -> int:
         assert_true(
             any(s.get("reason") == "pure_or_elemental_procedure" for s in inst_manifest["skipped"]),
             "pure_scale subroutine safely skipped",
+        )
+        mesh_data_inst = (staged_dir / "src" / "mesh_data.F90").read_text(encoding="utf-8")
+        mesh_data_flat = " ".join(mesh_data_inst.replace("&\n", " ").split())
+        assert_true(
+            "shape(this%polygons, kind=fua_rt_i8)" in mesh_data_flat,
+            f"OOP derived-type array with TBP+FINAL (this%polygons) instrumented via shape(..., kind=fua_rt_i8)\nFILE:\n{mesh_data_inst}",
         )
 
         # 3. Compile & run staged copy (default integer kind)

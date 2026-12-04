@@ -1,11 +1,11 @@
 !===-- fua_rt_mod.f90 - Portable Fortran interface to libfua_rt -----------===!
 !
-! Works with Intel ifort/ifx, Cray ftn, GNU gfortran (>=8), and LLVM flang.
+! Works with Intel ifort/ifx, Cray ftn, GNU gfortran, and LLVM flang.
 ! Uses explicit c_int32_t / c_int64_t kinds everywhere so user code compiled
 ! with -i8 / -r8 / -fdefault-integer-8 matches the C ABI cleanly.
-!
-! Compile with -DFUA_RT_NO_ASSUMED_RANK if using a pre-F2018 compiler that
-! lacks `type(*), dimension(..)` assumed-rank support.
+! Pure Fortran 2003 (no `type(*)` / assumed-rank required, so derived types
+! with type-bound procedures, finalizers, type parameters, and polymorphic
+! CLASS arrays all work cleanly without compiler error #8894).
 !===-----------------------------------------------------------------------===!
 
 module fua_rt_mod
@@ -102,19 +102,22 @@ module fua_rt_mod
 
 contains
 
-  ! Record pointer + shape for any normal array (allocatable, pointer,
-  ! assumed-shape, explicit-shape, derived-type component). Zero copy-in.
-  subroutine fua_rt_arg(loop_idx, slot, base_addr, arr, elem_bytes)
+  ! Record pointer + shape for any normal array (intrinsic, derived type with
+  ! type-bound procedures / finalizers / type parameters, polymorphic CLASS,
+  ! allocatable, pointer, assumed-shape, explicit-shape, component).
+  ! Caller passes `shape(expr, kind=fua_rt_i8)` so we never use `type(*)`
+  ! (avoiding Fortran C711 / Intel error #8894) and incur zero array copy-in.
+  subroutine fua_rt_arg(loop_idx, slot, base_addr, shp, elem_bytes)
     integer(c_int32_t), intent(in) :: loop_idx, slot, elem_bytes
     integer(c_intptr_t), intent(in) :: base_addr
-#ifndef FUA_RT_NO_ASSUMED_RANK
-    type(*), dimension(..), intent(in) :: arr
+    integer(c_int64_t), intent(in) :: shp(:)
     integer(c_int64_t) :: dims(15), nelem
     integer(c_int32_t) :: rk, d
-    rk = int(rank(arr), c_int32_t)
+    rk = int(size(shp), c_int32_t)
+    if (rk > 15_c_int32_t) rk = 15_c_int32_t
     dims = 0_c_int64_t
     if (rk > 0_c_int32_t) then
-      dims(1:rk) = shape(arr, kind=c_int64_t)
+      dims(1:rk) = shp(1:rk)
       nelem = 1_c_int64_t
       do d = 1_c_int32_t, rk
         if (dims(d) <= 0_c_int64_t) then
@@ -128,13 +131,6 @@ contains
     end if
     call fua_rt_record_arg_c(loop_idx, slot, base_addr, nelem, elem_bytes, &
                              rk, dims)
-#else
-    integer(c_int32_t), intent(in) :: arr
-    integer(c_int64_t) :: dims(1)
-    dims(1) = 0_c_int64_t
-    call fua_rt_record_arg_c(loop_idx, slot, base_addr, -1_c_int64_t, &
-                             elem_bytes, 0_c_int32_t, dims)
-#endif
   end subroutine fua_rt_arg
 
   ! Pointer-only variant for assumed-size dummy arrays (`dimension(*)`)

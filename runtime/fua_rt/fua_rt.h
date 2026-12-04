@@ -9,6 +9,7 @@
 #ifndef FUA_RT_H
 #define FUA_RT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
