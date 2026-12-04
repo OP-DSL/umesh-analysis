@@ -43,6 +43,7 @@ jobs:
           install-staging/bin/fua-analyze --help >/dev/null
           install-staging/bin/fua-opt --help >/dev/null
           install-staging/bin/fua-extract --help >/dev/null
+          install-staging/bin/fua-instrument --help >/dev/null
 
   scripts-and-python-lint:
     name: Lint Scripts & Python Extraction Driver
@@ -58,11 +59,13 @@ jobs:
             tools/fua-extract/stub_generator.py \
             tools/fua-extract/fc_wrapper.py \
             tools/fua-extract/fua_extract.py \
+            tools/fua-instrument/fua_instrument.py \
             tests/run_filecheck.py \
             tests/unit/test_extract_security.py \
             tests/integration/run_interproc_e2e.py \
             tests/integration/run_fortran_smoke.py \
             tests/integration/run_extract_resilience.py \
+            tests/integration/run_instrument_runtime.py \
             tests/integration/verify_bookleaf.py
 
       - name: fua-extract security regression tests (no Flang required)
@@ -70,7 +73,7 @@ jobs:
 
       - name: Syntax-check and shellcheck bootstrap scripts
         run: |
-          for s in scripts/*.sh tools/fua-extract/fua-extract; do
+          for s in scripts/*.sh tools/fua-extract/fua-extract tools/fua-instrument/fua-instrument runtime/fua_rt/build_fua_rt.sh; do
             bash -n "$s"
           done
-          shellcheck -S warning scripts/*.sh tools/fua-extract/fua-extract
+          shellcheck -S warning scripts/*.sh tools/fua-extract/fua-extract tools/fua-instrument/fua-instrument runtime/fua_rt/build_fua_rt.sh

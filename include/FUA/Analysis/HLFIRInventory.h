@@ -63,6 +63,8 @@ struct DeclaredVarInfo {
   bool isIntentIn = false;
   bool isIntentOut = false;
   bool isIntentInOut = false;
+  bool isOptional = false;
+  bool isAssumedSize = false;
   std::string globalSymbol;
   ArrayTypeInfo typeInfo;
   std::vector<ExprPtr> declaredExtents; // symbolic shape from fir.shape / fir.shape_shift
@@ -73,6 +75,7 @@ struct CFGNaturalLoop {
   mlir::Block *latch = nullptr;
   std::vector<mlir::Block *> blocks;
   std::string sourceLoc;
+  unsigned sourceLine = 0;
 };
 
 struct CallSiteInfo {
@@ -90,6 +93,7 @@ struct FunctionInventory {
   std::string symName;
   std::string displayName;
   std::string sourceLoc;
+  unsigned sourceLine = 0;
   bool isDeclaration = false;
   bool hasUnregisteredOps = false;
   std::vector<std::string> unregisteredOpNames;

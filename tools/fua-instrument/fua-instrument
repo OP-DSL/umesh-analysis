@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Launcher wrapper for fua-instrument (works both from source tree and installed prefix).
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/fua_instrument.py" ]]; then
+  exec python3 "${SCRIPT_DIR}/fua_instrument.py" "$@"
+elif [[ -f "${SCRIPT_DIR}/../share/fua/fua-instrument/fua_instrument.py" ]]; then
+  exec python3 "${SCRIPT_DIR}/../share/fua/fua-instrument/fua_instrument.py" "$@"
+else
+  echo "error: could not locate fua_instrument.py relative to ${SCRIPT_DIR}" >&2
+  exit 1
+fi

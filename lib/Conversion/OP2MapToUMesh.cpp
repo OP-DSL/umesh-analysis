@@ -100,6 +100,11 @@ UMeshEmitStats emitUMeshMLIR(const MeshModel &model, llvm::raw_ostream &os,
 
   for (size_t i = 0; i < model.loops.size(); ++i) {
     const auto &lp = model.loops[i];
+    if (opts.exercisedMask && i < opts.exercisedMask->size() &&
+        !(*opts.exercisedMask)[i]) {
+      stats.skippedNonConformant++;
+      continue;
+    }
     if (!opts.includeWholeArrayLoops &&
         (lp.loopKind == "whole_array" || lp.loopKind == "array_reduction")) {
       stats.skippedNonConformant++;

@@ -388,12 +388,85 @@ private:
   struct BaseArrayRef {
     std::string key;
     std::string name;
+    std::string localExpr;
     int dummyArgIdx = -1;
     bool isGlobal = false;
     bool isLocalArray = false;
+    bool isOptional = false;
+    bool isAssumedSize = false;
     ArrayTypeInfo typeInfo;
     std::vector<ExprPtr> declaredExtents;
   };
+
+  static int computeElemBytes(mlir::Type ty) {
+    if (!ty)
+      return 0;
+    if (ty.isF64())
+      return 8;
+    if (ty.isF32())
+      return 4;
+    if (ty.isF16() || ty.isBF16())
+      return 2;
+    if (ty.isF128())
+      return 16;
+    if (auto ity = llvm::dyn_cast<mlir::IntegerType>(ty))
+      return static_cast<int>((ity.getWidth() + 7) / 8);
+    if (auto lty = llvm::dyn_cast<fir::LogicalType>(ty))
+      return static_cast<int>(lty.getFKind());
+    if (auto cty = llvm::dyn_cast<mlir::ComplexType>(ty))
+      return 2 * computeElemBytes(cty.getElementType());
+    return 0;
+  }
+
+  static void populateAccessMetadata(const BaseArrayRef &base,
+                                     AnalyzedAccess &acc) {
+    acc.localExpr = base.localExpr;
+    acc.elementType = base.typeInfo.elementType;
+    acc.elemBytes = computeElemBytes(base.typeInfo.elementType);
+    acc.rank = static_cast<int>(base.typeInfo.staticShape.size());
+    acc.isInteger = base.typeInfo.elementType &&
+                    llvm::isa<mlir::IntegerType>(base.typeInfo.elementType);
+    acc.isAllocatable = base.typeInfo.isAllocatable;
+    acc.isPointer = base.typeInfo.isPointer;
+    acc.isOptional = base.isOptional;
+    acc.isAssumedSize = base.isAssumedSize;
+    acc.isGlobal = base.isGlobal;
+  }
+
+  // Build an in-scope Fortran expression for `val` in the enclosing procedure
+  // (without dereferencing local pointer aliases or applying interprocedural remaps).
+  std::string buildLocalFortranExpr(mlir::Value val) const {
+    if (!val)
+      return "";
+    if (const auto *directVar = inv_.lookupVar(val))
+      return directVar->shortName;
+    mlir::Value cur = unwrapHLFIRValue(val);
+    if (!cur)
+      return "";
+    if (const auto *curVar = inv_.lookupVar(cur))
+      return curVar->shortName;
+
+    std::vector<std::string> fields;
+    mlir::Value walk = cur;
+    int guard = 0;
+    while (walk && guard++ < 12) {
+      if (const auto *v = inv_.lookupVar(walk)) {
+        std::reverse(fields.begin(), fields.end());
+        std::string out = v->shortName;
+        for (const auto &f : fields)
+          out += "%" + f;
+        return out;
+      }
+      if (auto d = walk.getDefiningOp<hlfir::DesignateOp>()) {
+        if (d.getComponent().has_value())
+          fields.push_back(d.getComponent()->str());
+        walk = unwrapHLFIRValue(d.getMemref());
+        continue;
+      }
+      break;
+    }
+    return "";
+  }
 
   ExprPtr remapScalar(const std::string &key, const std::string &name) const {
     if (auto it = opts_.scalarBindings.find(key);
@@ -412,10 +485,25 @@ private:
                                                 int depth = 0) const {
     if (!val || depth > 12)
       return std::nullopt;
-    // Follow local Fortran pointer associations (`faces_c => Grid % faces_c`)
+    // Preserve the local in-scope Fortran expression before following local pointer alias.
     mlir::Value resolved = inv_.resolveLocalPointer(val);
-    if (resolved && resolved != val)
-      return resolveArrayValue(resolved, depth + 1);
+    if (resolved && resolved != val) {
+      auto sub = resolveArrayValue(resolved, depth + 1);
+      if (sub) {
+        std::string le = buildLocalFortranExpr(val);
+        if (!le.empty()) {
+          sub->localExpr = le;
+          if (const auto *pv = inv_.lookupVar(val)) {
+            sub->typeInfo.isPointer = sub->typeInfo.isPointer || pv->isPointer;
+            sub->typeInfo.isAllocatable =
+                sub->typeInfo.isAllocatable || pv->isAllocatable;
+            sub->isOptional = pv->isOptional;
+            sub->isAssumedSize = pv->isAssumedSize;
+          }
+        }
+      }
+      return sub;
+    }
 
     mlir::Value cur = unwrapHLFIRValue(val);
     if (!cur)
@@ -470,6 +558,7 @@ private:
         std::reverse(path.begin(), path.end());
         BaseArrayRef ref;
         ref.typeInfo = inspectFortranType(des.getType());
+        ref.localExpr = buildLocalFortranExpr(val);
         std::string origVarKey;
         if (!stoppedPtrRecType.empty()) {
           ref.key = "component:" + stoppedPtrRecType;
@@ -531,10 +620,15 @@ private:
     BaseArrayRef ref;
     ref.key = var->canonicalKey;
     ref.name = var->shortName;
+    ref.localExpr = var->shortName;
     ref.dummyArgIdx = var->dummyArgIdx;
     ref.isGlobal = var->isGlobal;
     ref.isLocalArray = (!var->isGlobal && var->dummyArgIdx < 0);
+    ref.isOptional = var->isOptional;
+    ref.isAssumedSize = var->isAssumedSize;
     ref.typeInfo = var->typeInfo;
+    ref.typeInfo.isAllocatable = ref.typeInfo.isAllocatable || var->isAllocatable;
+    ref.typeInfo.isPointer = ref.typeInfo.isPointer || var->isPointer;
     ref.declaredExtents = var->declaredExtents;
 
     if (auto it = opts_.varKeyRemap.find(ref.key);
@@ -1341,7 +1435,7 @@ private:
     acc.targetKey = base.key;
     acc.targetName = base.name;
     acc.targetKind = "dat";
-    acc.elementType = base.typeInfo.elementType;
+    populateAccessMetadata(base, acc);
     acc.perEntityShape = perEntityShape.empty()
                              ? std::vector<int64_t>{1}
                              : perEntityShape;
@@ -1695,7 +1789,7 @@ private:
                 acc.targetKey = arrBase->key;
                 acc.targetName = arrBase->name;
                 acc.targetKind = "dat";
-                acc.elementType = arrBase->typeInfo.elementType;
+                populateAccessMetadata(*arrBase, acc);
                 acc.mode = eff.mode;
                 acc.indirectionDepth = idxExpr->indirectionDepth();
                 acc.entityIndexExpr = idxExpr;
@@ -1720,6 +1814,7 @@ private:
               acc.targetKey = arrBase->key;
               acc.targetName = arrBase->name;
               acc.targetKind = "global";
+              populateAccessMetadata(*arrBase, acc);
               acc.mode = eff.mode;
               acc.calleePath.push_back(calleeDisp);
               mergeOrInsertAccess(std::move(acc));
@@ -1749,7 +1844,7 @@ private:
         acc.targetKey = base->key;
         acc.targetName = base->name;
         acc.targetKind = "dat";
-        acc.elementType = base->typeInfo.elementType;
+        populateAccessMetadata(*base, acc);
         acc.dummyArgIdx = base->dummyArgIdx;
         acc.mode = mode;
         acc.targetDeclaredExtents = base->declaredExtents;
@@ -1762,7 +1857,7 @@ private:
       acc.targetKey = base->key;
       acc.targetName = base->name;
       acc.targetKind = "dat";
-      acc.elementType = base->typeInfo.elementType;
+      populateAccessMetadata(*base, acc);
       acc.dummyArgIdx = base->dummyArgIdx;
       acc.mode = mode;
       acc.targetDeclaredExtents = base->declaredExtents;
@@ -1814,6 +1909,18 @@ private:
         if (ex.componentSelector == "static" &&
             acc.componentSelector != "static")
           ex.componentSelector = acc.componentSelector;
+        if (ex.localExpr.empty() && !acc.localExpr.empty())
+          ex.localExpr = acc.localExpr;
+        if (ex.elemBytes == 0 && acc.elemBytes > 0)
+          ex.elemBytes = acc.elemBytes;
+        if (ex.rank == 0 && acc.rank > 0)
+          ex.rank = acc.rank;
+        ex.isInteger = ex.isInteger || acc.isInteger;
+        ex.isAllocatable = ex.isAllocatable || acc.isAllocatable;
+        ex.isPointer = ex.isPointer || acc.isPointer;
+        ex.isOptional = ex.isOptional || acc.isOptional;
+        ex.isAssumedSize = ex.isAssumedSize || acc.isAssumedSize;
+        ex.isGlobal = ex.isGlobal || acc.isGlobal;
         for (const auto &c : acc.calleePath) {
           if (std::find(ex.calleePath.begin(), ex.calleePath.end(), c) ==
               ex.calleePath.end())
@@ -1894,6 +2001,7 @@ AnalyzedLoop analyzeCFGLoop(const CFGNaturalLoop &nl,
   loop.callContext = opts.callContext;
   loop.loopKind = "cfg_loop";
   loop.sourceLoc = nl.sourceLoc;
+  loop.sourceLine = nl.sourceLine;
   loop.anchorOp = nl.header && !nl.header->empty() ? &nl.header->front() : nullptr;
   loop.boundExprStr = "cfg_while_or_goto";
 
@@ -2106,6 +2214,7 @@ analyzeFunctionLoops(const FunctionInventory &inv,
     loop.callContext = opts.callContext;
     loop.loopKind = dl.getUnordered() ? "do_unordered" : "do_loop";
     loop.sourceLoc = formatSourceLoc(dl.getLoc());
+    loop.sourceLine = extractSourceLine(dl.getLoc());
     loop.anchorOp = dl;
 
     // Check for inverted small-arity outer loop wrapping a mesh loop (e.g. DO jj=1,4; DO kk=1,nel)
@@ -2289,6 +2398,7 @@ analyzeFunctionLoops(const FunctionInventory &inv,
             ? "array_reduction"
             : "whole_array";
     loop.sourceLoc = formatSourceLoc(op->getLoc());
+    loop.sourceLine = extractSourceLine(op->getLoc());
     loop.anchorOp = op;
     loop.boundExprStr = "whole_array";
 

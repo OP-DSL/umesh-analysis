@@ -27,8 +27,17 @@ struct DiagnosticItem {
 struct AnalyzedAccess {
   std::string targetKey;       // canonical storage or variable key
   std::string targetName;      // human-readable short name
+  std::string localExpr;       // in-scope Fortran expression in enclosing procedure
   std::string targetKind;      // "dat" | "global" | "index" | "local_array"
   mlir::Type elementType;
+  int elemBytes = 0;
+  int rank = 0;
+  bool isInteger = false;
+  bool isAllocatable = false;
+  bool isPointer = false;
+  bool isOptional = false;
+  bool isAssumedSize = false;
+  bool isGlobal = false;
   std::vector<int64_t> perEntityShape;
   int dummyArgIdx = -1;
   mlir::op2map::AccessMode mode = mlir::op2map::AccessMode::unknown;
@@ -52,6 +61,7 @@ struct AnalyzedLoop {
   std::string callContext = "default";
   std::string loopKind; // "do_loop" | "do_unordered" | "cfg_loop" | "whole_array" | "array_reduction"
   std::string sourceLoc;
+  unsigned sourceLine = 0;
   mlir::Operation *anchorOp = nullptr;
 
   ExprPtr lowerBound;

@@ -672,8 +672,10 @@ static std::vector<CFGNaturalLoop> detectCFGLoops(mlir::func::FuncOp funcOp) {
         nl.header = succ;
         nl.latch = &blk;
         nl.blocks.assign(bodySet.begin(), bodySet.end());
-        if (!succ->empty())
+        if (!succ->empty()) {
           nl.sourceLoc = formatSourceLoc(succ->front().getLoc());
+          nl.sourceLine = extractSourceLine(succ->front().getLoc());
+        }
         headerToLoopIdx[succ] = loops.size();
         loops.push_back(std::move(nl));
       }
@@ -688,6 +690,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
   inv.symName = funcOp.getSymName().str();
   inv.displayName = demangleFlangSymbol(inv.symName);
   inv.sourceLoc = formatSourceLoc(funcOp.getLoc());
+  inv.sourceLine = extractSourceLine(funcOp.getLoc());
   inv.isDeclaration = funcOp.isDeclaration() || funcOp.getBlocks().empty();
   if (inv.isDeclaration)
     return inv;
@@ -730,6 +733,8 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
           bits, fir::FortranVariableFlagsEnum::intent_out);
       info.isIntentInOut = fir::bitEnumContainsAny(
           bits, fir::FortranVariableFlagsEnum::intent_inout);
+      info.isOptional = fir::bitEnumContainsAny(
+          bits, fir::FortranVariableFlagsEnum::optional);
     }
 
     // Check if dummy arg
@@ -803,14 +808,27 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
     mlir::Operation *shapeOp = decl.getShape().getDefiningOp();
     if (!shapeOp)
       continue;
+    auto isAssumedExtentVal = [](mlir::Value ext) {
+      if (!ext)
+        return false;
+      if (mlir::Operation *d = ext.getDefiningOp())
+        return d->getName().getStringRef() == "fir.assumed_size_extent";
+      return false;
+    };
     if (auto s = llvm::dyn_cast<fir::ShapeOp>(shapeOp)) {
-      for (mlir::Value ext : s.getExtents())
+      for (mlir::Value ext : s.getExtents()) {
+        if (isAssumedExtentVal(ext))
+          var.isAssumedSize = true;
         var.declaredExtents.push_back(evalExtentExpr(ext, inv));
+      }
     } else if (auto ss = llvm::dyn_cast<fir::ShapeShiftOp>(shapeOp)) {
       // Operands alternate: (origin_0, extent_0, origin_1, extent_1, ...)
       auto ops = ss.getPairs();
-      for (size_t i = 1; i < ops.size(); i += 2)
+      for (size_t i = 1; i < ops.size(); i += 2) {
+        if (isAssumedExtentVal(ops[i]))
+          var.isAssumedSize = true;
         var.declaredExtents.push_back(evalExtentExpr(ops[i], inv));
+      }
     }
   }
 

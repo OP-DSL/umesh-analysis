@@ -2,11 +2,13 @@
 
 #include "FUA/Report/ReportEmitters.h"
 
+#include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
 
 #include <algorithm>
 #include <map>
 #include <set>
+#include <sstream>
 
 namespace fua {
 
@@ -42,7 +44,8 @@ std::string mdEscape(llvm::StringRef s) {
 
 void emitJSONReport(const WholeProgram &wp,
                     const WholeProgramAnalysisResult &wpRes,
-                    const MeshModel &model, llvm::raw_ostream &os) {
+                    const MeshModel &model, llvm::raw_ostream &os,
+                    const RuntimeFusionResult *rtFusion) {
   llvm::json::OStream J(os, /*IndentSize=*/2);
 
   int unitsOk = 0, unitsFailed = 0;
@@ -207,6 +210,10 @@ void emitJSONReport(const WholeProgram &wp,
         std::string iterSet =
             i < model.loopIterationSetSym.size() ? model.loopIterationSetSym[i]
                                                  : "";
+        std::string sourceRelPath;
+        if (auto uIt = wp.funcToUnitIdx.find(lp.enclosingFuncSym);
+            uIt != wp.funcToUnitIdx.end() && uIt->second < wp.units.size())
+          sourceRelPath = wp.units[uIt->second].meta.relPath;
         J.object([&] {
           J.attribute("loop_id", lp.loopId);
           J.attribute("enclosing_func", lp.enclosingFuncDisplay);
@@ -217,14 +224,27 @@ void emitJSONReport(const WholeProgram &wp,
           J.attribute("iteration_set", iterSet);
           J.attribute("bound_expr", lp.boundExprStr);
           J.attribute("source_loc", lp.sourceLoc);
+          J.attribute("source_rel_path", sourceRelPath);
+          J.attribute("source_line", static_cast<int64_t>(lp.sourceLine));
           J.attributeArray("accesses", [&] {
             for (const auto &a : lp.accesses) {
+              bool isMap = model.mapByStorageId.count(a.targetKey) > 0;
               J.object([&] {
                 J.attribute("target", a.targetName);
                 J.attribute("target_key", a.targetKey);
+                J.attribute("local_expr", a.localExpr);
                 J.attribute("kind", a.targetKind);
                 J.attribute("mode", modeStr(a.mode));
                 J.attribute("indirection_depth", a.indirectionDepth);
+                J.attribute("elem_bytes", a.elemBytes);
+                J.attribute("rank", a.rank);
+                J.attribute("is_integer", a.isInteger);
+                J.attribute("is_allocatable", a.isAllocatable);
+                J.attribute("is_pointer", a.isPointer);
+                J.attribute("is_optional", a.isOptional);
+                J.attribute("is_assumed_size", a.isAssumedSize);
+                J.attribute("is_global", a.isGlobal);
+                J.attribute("is_map", isMap);
                 J.attributeArray("maps", [&] {
                   for (const auto &mn : a.mapChainNames)
                     J.value(mn);
@@ -251,6 +271,66 @@ void emitJSONReport(const WholeProgram &wp,
               });
             }
           });
+          if (rtFusion && rtFusion->loaded && i < rtFusion->loopViews.size() &&
+              rtFusion->loopViews[i].has_value()) {
+            const auto &rv = *rtFusion->loopViews[i];
+            J.attributeObject("runtime", [&] {
+              J.attribute("exercised", rv.exercised);
+              J.attribute("invocations", static_cast<int64_t>(rv.invocations));
+              J.attribute("total_iters", static_cast<int64_t>(rv.totalIters));
+              J.attribute("min_trip", rv.minTrip);
+              J.attribute("max_trip", rv.maxTrip);
+              J.attribute("wall_time_ms", rv.wallTimeMs);
+              J.attribute("wall_time_pct", rv.wallTimePct);
+              J.attributeArray("observed_bounds", [&] {
+                for (const auto &b : rv.bounds) {
+                  J.object([&] {
+                    J.attribute("lb", b.lb);
+                    J.attribute("ub", b.ub);
+                    J.attribute("step", b.step);
+                    J.attribute("trip", b.trip);
+                    J.attribute("count", static_cast<int64_t>(b.count));
+                  });
+                }
+              });
+              J.attributeArray("call_contexts", [&] {
+                for (const auto &c : rv.callContexts) {
+                  J.object([&] {
+                    J.attribute("invocations",
+                                static_cast<int64_t>(c.invocations));
+                    J.attribute("wall_time_ms",
+                                static_cast<double>(c.wallNs) / 1.0e6);
+                    J.attributeArray("stack", [&] {
+                      for (const auto &fn : c.stack)
+                        J.value(fn);
+                    });
+                  });
+                }
+              });
+            });
+          }
+        });
+      }
+    });
+
+    J.attributeArray("procedures", [&] {
+      std::vector<std::string> syms;
+      syms.reserve(wp.funcBySymbol.size());
+      for (const auto &[sym, _] : wp.funcBySymbol)
+        syms.push_back(sym);
+      std::sort(syms.begin(), syms.end());
+      for (const std::string &sym : syms) {
+        const auto *inv = wp.funcBySymbol.at(sym);
+        std::string relPath;
+        if (auto uIt = wp.funcToUnitIdx.find(sym);
+            uIt != wp.funcToUnitIdx.end() && uIt->second < wp.units.size())
+          relPath = wp.units[uIt->second].meta.relPath;
+        J.object([&] {
+          J.attribute("sym_name", inv->symName);
+          J.attribute("display_name", inv->displayName);
+          J.attribute("rel_path", relPath);
+          J.attribute("source_loc", inv->sourceLoc);
+          J.attribute("source_line", static_cast<int64_t>(inv->sourceLine));
         });
       }
     });
@@ -268,13 +348,128 @@ void emitJSONReport(const WholeProgram &wp,
         });
       }
     });
+
+    if (rtFusion && rtFusion->loaded) {
+      J.attributeObject("runtime_profile", [&] {
+        J.attribute("profile_path", rtFusion->profilePath);
+        J.attribute("mpi_rank", rtFusion->mpiRank);
+        J.attribute("total_program_wall_ms",
+                    static_cast<double>(rtFusion->totalProgramWallNs) / 1.0e6);
+        J.attribute("total_tracked_loop_wall_ms",
+                    static_cast<double>(rtFusion->totalTrackedLoopWallNs) /
+                        1.0e6);
+        J.attribute("matched_loops",
+                    static_cast<int64_t>(rtFusion->matchedLoops));
+        J.attribute("exercised_loops",
+                    static_cast<int64_t>(rtFusion->exercisedLoops));
+        J.attribute("unexercised_loops",
+                    static_cast<int64_t>(rtFusion->unexercisedLoops));
+        J.attribute("distinct_runtime_buffers",
+                    static_cast<int64_t>(rtFusion->totalDistinctBuffers));
+
+        J.attributeArray("alias_groups", [&] {
+          for (const auto &g : rtFusion->aliasGroups) {
+            J.object([&] {
+              J.attribute("group_id", g.groupId);
+              J.attribute("backing_bytes", static_cast<int64_t>(g.backingBytes));
+              J.attribute("is_multi_shape_scratch", g.isMultiShapeScratch);
+              J.attributeArray("members", [&] {
+                for (const auto &m : g.members) {
+                  J.object([&] {
+                    J.attribute("target_key", m.targetKey);
+                    J.attribute("target_name", m.targetName);
+                    J.attribute("local_expr", m.localExpr);
+                    J.attribute("enclosing_func", m.enclosingFunc);
+                    J.attribute("relation", m.relation);
+                    J.attribute("offset_bytes",
+                                static_cast<int64_t>(m.offsetBytes));
+                    J.attribute("elem_bytes", m.elemBytes);
+                    J.attribute("hits", static_cast<int64_t>(m.hits));
+                    J.attributeArray("observed_dims", [&] {
+                      for (int64_t d : m.observedDims)
+                        J.value(d);
+                    });
+                  });
+                }
+              });
+            });
+          }
+        });
+
+        J.attributeArray("multi_instance_arrays", [&] {
+          for (const auto &mi : rtFusion->multiInstanceArrays) {
+            J.object([&] {
+              J.attribute("target_key", mi.targetKey);
+              J.attribute("target_name", mi.targetName);
+              J.attribute("distinct_addresses",
+                          static_cast<int64_t>(mi.distinctAddresses));
+              J.attributeArray("distinct_entity_sizes", [&] {
+                for (int64_t s : mi.distinctEntitySizes)
+                  J.value(s);
+              });
+            });
+          }
+        });
+
+        J.attributeArray("set_equivalences", [&] {
+          for (const auto &eq : rtFusion->setEquivalences) {
+            J.object([&] {
+              J.attribute("group_id", eq.groupId);
+              J.attributeArray("observed_sizes", [&] {
+                for (int64_t s : eq.observedSizes)
+                  J.value(s);
+              });
+              J.attributeArray("set_syms", [&] {
+                for (const auto &s : eq.setSyms)
+                  J.value(s);
+              });
+              J.attributeArray("extent_labels", [&] {
+                for (const auto &e : eq.extentLabels)
+                  J.value(e);
+              });
+              J.attributeArray("loop_ids", [&] {
+                for (const auto &l : eq.loopIds)
+                  J.value(l);
+              });
+              J.attributeArray("array_names", [&] {
+                for (const auto &a : eq.arrayNames)
+                  J.value(a);
+              });
+            });
+          }
+        });
+
+        J.attributeArray("map_observations", [&] {
+          for (const auto &mo : rtFusion->mapObservations) {
+            J.object([&] {
+              J.attribute("target_key", mo.targetKey);
+              J.attribute("target_name", mo.targetName);
+              J.attribute("loop_id", mo.loopId);
+              J.attribute("rank", mo.probe.rank);
+              J.attribute("count", mo.probe.count);
+              J.attribute("min_val", mo.probe.minVal);
+              J.attribute("max_val", mo.probe.maxVal);
+              J.attribute("has_negative", mo.probe.hasNegative);
+              J.attribute("has_zero", mo.probe.hasZero);
+              J.attribute("all_unique", mo.probe.allUnique);
+              J.attribute("is_permutation", mo.probe.isPermutation);
+              J.attributeArray("matching_target_sets", [&] {
+                for (const auto &s : mo.matchingTargetSets)
+                  J.value(s);
+              });
+            });
+          }
+        });
+      });
+    }
   });
   os << "\n";
 }
 
 void emitMarkdownReport(const WholeProgram &wp,
                         const WholeProgramAnalysisResult &wpRes,
-                        const MeshModel &model, llvm::raw_ostream &os) {
+                        const MeshModel &model, llvm::raw_ostream &os,
+                        const RuntimeFusionResult *rtFusion) {
   int unitsOk = 0, unitsFailed = 0;
   for (const auto &u : wp.units) {
     if (u.meta.status == "ok" && !u.parseFailed)
@@ -452,6 +647,159 @@ void emitMarkdownReport(const WholeProgram &wp,
         err += (err.empty() ? "" : "; ") + e;
       os << "| `" << mdEscape(u.meta.relPath) << "` | " << mdEscape(err)
          << " |\n";
+    }
+  }
+
+  // 10. Runtime Execution Profile & Dynamic Equivalence Fusion
+  if (rtFusion && rtFusion->loaded) {
+    os << "\n## 10. Runtime Execution Profile & Dynamic Equivalence\n\n";
+    os << "| Metric | Value |\n|---|---:|\n";
+    os << "| MPI rank sampled | " << rtFusion->mpiRank << " |\n";
+    os << "| Program wall time (ms) | "
+       << llvm::format("%.2f",
+                       static_cast<double>(rtFusion->totalProgramWallNs) / 1.0e6)
+       << " |\n";
+    os << "| Tracked loop wall time (ms) | "
+       << llvm::format("%.2f",
+                       static_cast<double>(rtFusion->totalTrackedLoopWallNs) /
+                           1.0e6)
+       << " |\n";
+    os << "| Instrumented loops matched | " << rtFusion->matchedLoops << " |\n";
+    os << "| **Exercised loops** | **" << rtFusion->exercisedLoops << "** |\n";
+    os << "| Unexercised (cold/dead for this run) | "
+       << rtFusion->unexercisedLoops << " |\n";
+    os << "| Distinct runtime buffers observed | "
+       << rtFusion->totalDistinctBuffers << " |\n";
+    os << "| Runtime array alias groups | " << rtFusion->aliasGroups.size()
+       << " |\n";
+    os << "| Runtime set size equivalences | "
+       << rtFusion->setEquivalences.size() << " |\n";
+
+    // Hot exercised loops ranked by wall time
+    std::vector<size_t> hotIdxs;
+    for (size_t i = 0; i < model.loops.size(); ++i) {
+      if (i < rtFusion->loopViews.size() && rtFusion->loopViews[i] &&
+          rtFusion->loopViews[i]->exercised)
+        hotIdxs.push_back(i);
+    }
+    std::sort(hotIdxs.begin(), hotIdxs.end(), [&](size_t a, size_t b) {
+      return rtFusion->loopViews[a]->wallTimeMs >
+             rtFusion->loopViews[b]->wallTimeMs;
+    });
+
+    os << "\n### 10.1 Hot Exercised Loops (Ranked by Wall Time)\n\n";
+    if (hotIdxs.empty()) {
+      os << "_No instrumented loops were executed in this run._\n";
+    } else {
+      os << "| Procedure | Location | Class | Calls | Trip Range | Wall (ms) | Share % |\n";
+      os << "|---|---|---|---:|---:|---:|---:|\n";
+      size_t limit = std::min<size_t>(50, hotIdxs.size());
+      for (size_t k = 0; k < limit; ++k) {
+        size_t i = hotIdxs[k];
+        const auto &lp = model.loops[i];
+        const auto &rv = *rtFusion->loopViews[i];
+        std::string tripStr = rv.minTrip == rv.maxTrip
+                                  ? std::to_string(rv.maxTrip)
+                                  : (std::to_string(rv.minTrip) + ".." +
+                                     std::to_string(rv.maxTrip));
+        os << "| `" << mdEscape(lp.enclosingFuncDisplay) << "` | `"
+           << mdEscape(lp.sourceLoc) << "` | `" << clsStr(lp.classification)
+           << "` | " << rv.invocations << " | " << tripStr << " | "
+           << llvm::format("%.3f", rv.wallTimeMs) << " | "
+           << llvm::format("%.1f%%", rv.wallTimePct) << " |\n";
+      }
+    }
+
+    // Runtime array pointer/interval alias groups
+    os << "\n### 10.2 Runtime Array & Pointer Alias Equivalence Groups\n\n";
+    if (rtFusion->aliasGroups.empty()) {
+      os << "_No cross-variable pointer/slice aliases detected among exercised loops._\n";
+    } else {
+      os << "| Group | Backing Bytes | Scratch? | Aliased Members (func::expr @ offset) |\n";
+      os << "|---|---:|---|---|\n";
+      for (const auto &g : rtFusion->aliasGroups) {
+        std::string mstr;
+        for (const auto &m : g.members) {
+          if (!mstr.empty())
+            mstr += "; ";
+          mstr += m.enclosingFunc + "::" + m.localExpr;
+          if (m.offsetBytes > 0)
+            mstr += " [+" + std::to_string(m.offsetBytes) + "B]";
+          if (!m.observedDims.empty()) {
+            mstr += " (";
+            for (size_t d = 0; d < m.observedDims.size(); ++d) {
+              if (d > 0)
+                mstr += "x";
+              mstr += std::to_string(m.observedDims[d]);
+            }
+            mstr += ")";
+          }
+        }
+        os << "| `" << g.groupId << "` | " << g.backingBytes << " | "
+           << (g.isMultiShapeScratch ? "**YES**" : "no") << " | `"
+           << mdEscape(mstr) << "` |\n";
+      }
+    }
+
+    // Multi-instance arrays (multigrid / multi-block)
+    if (!rtFusion->multiInstanceArrays.empty()) {
+      os << "\n### 10.3 Multi-Instance Arrays (Multigrid / Multi-Block)\n\n";
+      os << "| Array | Distinct Base Addresses | Observed Entity Sizes |\n";
+      os << "|---|---:|---|\n";
+      for (const auto &mi : rtFusion->multiInstanceArrays) {
+        std::string szStr;
+        for (int64_t s : mi.distinctEntitySizes)
+          szStr += (szStr.empty() ? "" : ", ") + std::to_string(s);
+        os << "| `" << mdEscape(mi.targetName) << "` | "
+           << mi.distinctAddresses << " | `" << szStr << "` |\n";
+      }
+    }
+
+    // Runtime set size equivalences
+    os << "\n### 10.4 Runtime Set Size Equivalence Groups\n\n";
+    if (rtFusion->setEquivalences.empty()) {
+      os << "_No mesh-scale runtime trip counts or array entity extents observed._\n";
+    } else {
+      os << "| Group | Observed Sizes | Static Sets | Extent Expressions | Loops | Arrays |\n";
+      os << "|---|---|---|---|---:|---|\n";
+      for (const auto &eq : rtFusion->setEquivalences) {
+        auto joinVec = [](const std::vector<std::string> &v, size_t maxShow) {
+          std::string s;
+          for (size_t idx = 0; idx < v.size() && idx < maxShow; ++idx)
+            s += (s.empty() ? "" : ", ") + v[idx];
+          if (v.size() > maxShow)
+            s += ", ... (+" + std::to_string(v.size() - maxShow) + ")";
+          return s.empty() ? std::string("-") : s;
+        };
+        std::string szStr;
+        for (int64_t s : eq.observedSizes)
+          szStr += (szStr.empty() ? "" : ", ") + std::to_string(s);
+        os << "| `" << eq.groupId << "` | `" << szStr << "` | `"
+           << mdEscape(joinVec(eq.setSyms, 6)) << "` | `"
+           << mdEscape(joinVec(eq.extentLabels, 6)) << "` | "
+           << eq.loopIds.size() << " | `"
+           << mdEscape(joinVec(eq.arrayNames, 8)) << "` |\n";
+      }
+    }
+
+    // Empirical map probes
+    if (!rtFusion->mapObservations.empty()) {
+      os << "\n### 10.5 Empirical Integer Map Probes (One-Shot)\n\n";
+      os << "| Map | Rank | Count | Min..Max | Negative? | Permutation? | Matching Target Sets |\n";
+      os << "|---|---:|---:|---|---|---|---|---|\n";
+      for (const auto &mo : rtFusion->mapObservations) {
+        std::string ts;
+        for (const auto &s : mo.matchingTargetSets)
+          ts += (ts.empty() ? "" : ", ") + s;
+        os << "| `" << mdEscape(mo.targetName) << "` | " << mo.probe.rank
+           << " | " << mo.probe.count << " | `" << mo.probe.minVal << ".."
+           << mo.probe.maxVal << "` | "
+           << (mo.probe.hasNegative ? "yes" : "no") << " | "
+           << (mo.probe.isPermutation ? "**yes (bijection)**"
+               : mo.probe.allUnique   ? "unique"
+                                      : "no")
+           << " | `" << (ts.empty() ? "-" : mdEscape(ts)) << "` |\n";
+      }
     }
   }
 }

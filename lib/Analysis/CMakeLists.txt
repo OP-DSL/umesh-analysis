@@ -9,6 +9,7 @@ add_mlir_library(FUAAnalysis
   CalleeSummary.cpp
   InterproceduralBinding.cpp
   MeshDiscovery.cpp
+  RuntimeProfile.cpp
 
   LINK_LIBS PUBLIC
   FUAOP2MapDialect

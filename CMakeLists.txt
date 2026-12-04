@@ -31,6 +31,7 @@ install(TARGETS fua-analyze fua-opt
 )
 install(PROGRAMS
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-extract/fua-extract"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-instrument/fua-instrument"
   DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
 install(FILES
@@ -39,6 +40,15 @@ install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-extract/stub_generator.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-extract/fc_wrapper.py"
   DESTINATION "${CMAKE_INSTALL_DATADIR}/fua/fua-extract"
+)
+install(FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-instrument/fua_instrument.py"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/fua/fua-instrument"
+)
+install(DIRECTORY
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/fua_rt"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/fua/runtime"
+  USE_SOURCE_PERMISSIONS
 )
 install(DIRECTORY
   "${CMAKE_CURRENT_SOURCE_DIR}/hints/"

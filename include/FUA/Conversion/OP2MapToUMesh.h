@@ -14,6 +14,8 @@ struct UMeshEmitOptions {
   bool relaxPermutationMaps = false;
   // Exclude whole-array initializations (only emit explicit DO loops) if false.
   bool includeWholeArrayLoops = true;
+  // Optional 1-to-1 mask with model.loops: when non-null, emit only exercised loops.
+  const std::vector<bool> *exercisedMask = nullptr;
 };
 
 struct UMeshEmitStats {

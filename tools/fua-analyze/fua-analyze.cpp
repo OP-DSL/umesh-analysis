@@ -4,6 +4,7 @@
 #include "FUA/Analysis/InterproceduralBinding.h"
 #include "FUA/Analysis/MeshDiscovery.h"
 #include "FUA/Analysis/ProjectManifest.h"
+#include "FUA/Analysis/RuntimeProfile.h"
 #include "FUA/Conversion/OP2MapRaising.h"
 #include "FUA/Conversion/OP2MapToUMesh.h"
 #include "FUA/Dialect/Dialects.h"
@@ -57,6 +58,14 @@ llvm::cl::opt<std::string> manifestFile(
 llvm::cl::opt<std::string> hintsFile(
     "hints", llvm::cl::desc("Optional path to mesh_hints.yaml"),
     llvm::cl::value_desc("filename"));
+llvm::cl::opt<std::string> runtimeProfileFile(
+    "runtime-profile",
+    llvm::cl::desc("Optional path to fua_runtime_rank0.json produced by an instrumented run"),
+    llvm::cl::value_desc("filename"));
+llvm::cl::opt<bool> exercisedOnly(
+    "exercised-only",
+    llvm::cl::desc("When --runtime-profile is given, emit UMesh MLIR only for exercised loops"),
+    llvm::cl::init(false));
 llvm::cl::opt<std::string> outDir(
     "out-dir", llvm::cl::desc("Output directory for reports and IR"),
     llvm::cl::init("fua_out"));
@@ -184,6 +193,20 @@ int main(int argc, char **argv) {
     llvm::PrettyStackTraceString traceOffLoop("Phase: Off-loop audit");
     fua::runOffLoopAudit(wp, wpRes, hints, model);
   }
+
+  std::optional<fua::RuntimeFusionResult> rtFusion;
+  if (!runtimeProfileFile.empty()) {
+    llvm::PrettyStackTraceString traceRT("Phase: Runtime profile fusion");
+    logPhase("Loading and fusing runtime profile...");
+    auto profOrErr = fua::loadRuntimeProfile(runtimeProfileFile);
+    if (!profOrErr) {
+      llvm::errs() << "error: " << llvm::toString(profOrErr.takeError()) << "\n";
+      return 1;
+    }
+    rtFusion = fua::fuseRuntimeProfile(wp, model, *profOrErr);
+  }
+  const fua::RuntimeFusionResult *rtPtr = rtFusion ? &*rtFusion : nullptr;
+
   logPhase("Emitting requested outputs...");
 
   std::filesystem::path outPath(outDir.getValue());
@@ -200,7 +223,7 @@ int main(int argc, char **argv) {
                      << ec.message() << "\n";
         return 1;
       }
-      fua::emitJSONReport(wp, wpRes, model, os);
+      fua::emitJSONReport(wp, wpRes, model, os, rtPtr);
       llvm::outs() << "Wrote JSON map -> " << jsonFile << "\n";
     }
     {
@@ -211,7 +234,7 @@ int main(int argc, char **argv) {
                      << ec.message() << "\n";
         return 1;
       }
-      fua::emitMarkdownReport(wp, wpRes, model, os);
+      fua::emitMarkdownReport(wp, wpRes, model, os, rtPtr);
       llvm::outs() << "Wrote Markdown map -> " << mdFile << "\n";
     }
     {
@@ -257,6 +280,8 @@ int main(int argc, char **argv) {
     }
     fua::UMeshEmitOptions uopts;
     uopts.relaxPermutationMaps = relaxPermutationMaps;
+    if (exercisedOnly && rtPtr && rtPtr->loaded)
+      uopts.exercisedMask = &rtPtr->exercisedMask;
     auto ustats = fua::emitUMeshMLIR(model, os, uopts);
     llvm::outs() << "Wrote UMesh MLIR (" << ustats.emittedLoops
                  << " raised loops, " << ustats.relaxedPermutationLoops
@@ -308,6 +333,13 @@ int main(int argc, char **argv) {
                  << ", non_mesh="
                  << clsCounts[static_cast<int>(mlir::op2map::LoopClassification::non_mesh)]
                  << ")\n";
+    if (rtPtr && rtPtr->loaded) {
+      llvm::outs() << "Runtime fusion: " << rtPtr->exercisedLoops << "/"
+                   << rtPtr->matchedLoops << " matched loops exercised | "
+                   << rtPtr->aliasGroups.size() << " alias group(s) | "
+                   << rtPtr->setEquivalences.size() << " set equivalence(s) | "
+                   << rtPtr->mapObservations.size() << " map probe(s)\n";
+    }
   }
   return 0;
 }

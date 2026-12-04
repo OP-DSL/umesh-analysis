@@ -175,6 +175,57 @@ Optional flags:
 - **`--max-reproducers N`**: Cap the number of anonymized `.anon.mlir` reproducers emitted (default: `15`).
 - **`-v` / `--verbose`**: Print phase progress and timings to stderr during analysis.
 
+### Step 3 (Optional) — Dynamic Runtime Profiling & Alias/Set Fusion (`fua-instrument`)
+
+To discover which loops and paths actually execute for a specific run configuration — and which arrays, pointers, scratch slices, and loop sets are identical at runtime — use `fua-instrument` to create a **full staged copy** of your source tree with low-overhead loop-entry/exit and pointer/shape hooks, build it natively with your Cray/Intel (`ftn`/`ifx`/`ifort`) toolchain, run it, and fuse the resulting profile back into `fua-analyze`:
+
+```bash
+# 3a. Stage a FULL instrumented copy of the source tree (original SRC_DIR stays read-only)
+export STAGED_DIR=/path/to/instrumented_src
+apptainer exec --cleanenv --containall \
+  --bind "${SRC_DIR}:/work/src:ro,${OUT_DIR}:/work/out,${STAGED_DIR}:/work/staged" \
+  "$SIF" \
+  fua-instrument \
+    --src /work/src \
+    --map /work/out/report/codebase_map.json \
+    --out-dir /work/staged \
+    --force
+
+# 3b. On the host Cray/Intel build environment, build the portable runtime library:
+FC=ftn CC=cc "${STAGED_DIR}/fua_rt/build_fua_rt.sh"
+# (or FC=ifx CC=icx / FC=ifort CC=icc)
+
+# 3c. Compile your application inside ${STAGED_DIR} with your normal build system, adding:
+#   Fortran flag: -I${STAGED_DIR}/fua_rt
+#   Link flag:    ${STAGED_DIR}/fua_rt/libfua_rt.a -lpthread
+
+# 3d. Run your configuration (zero runtime I/O; rank 0 dumps JSON automatically on exit):
+mkdir -p "${OUT_DIR}/runtime"
+FUA_RT_OUT="${OUT_DIR}/runtime" srun ./your_app <args>
+# Optional: prepend LD_PRELOAD="${STAGED_DIR}/fua_rt/libfua_rt_preload.so" to track raw WORK/malloc pools.
+
+# 3e. Fuse runtime execution counts, wall times, pointer aliases, set equivalences & map probes:
+apptainer exec --cleanenv --containall \
+  --bind "${OUT_DIR}:/work/out" \
+  "$SIF" \
+  fua-analyze \
+    --manifest /work/out/extract/project.fua.json \
+    --runtime-profile /work/out/runtime/fua_runtime_rank0.json \
+    --out-dir /work/out/report_fused \
+    --emit-reports \
+    --emit-op2map \
+    --emit-umesh \
+    --exercised-only \
+    --emit-llm-diagnostics \
+    --verify-redaction
+```
+
+Runtime environment variables supported by `libfua_rt`:
+- `FUA_RT_OUT=<dir_or_json>`: Where to write `fua_runtime_rank0.json` (default: current directory).
+- `FUA_RT_ALL_RANKS=1`: Dump one JSON per MPI rank instead of rank 0 only (auto-detects `PALS_RANKID`, `PMI_RANK`, `SLURM_PROCID`, `OMPI_COMM_WORLD_RANK`).
+- `FUA_RT_SAMPLE_MAPS=0`: Disable one-shot integer map min/max/permutation probing.
+- `FUA_RT_DISABLE=1`: Instant zero-overhead runtime kill-switch.
+
 ---
 
 ## 4. Inspecting Local Reports vs. Exporting Zero-Leak Diagnostics

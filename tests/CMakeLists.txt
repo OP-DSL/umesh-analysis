@@ -131,4 +131,15 @@ if(FUA_FLANG_EXECUTABLE)
       --fua-opt "$<TARGET_FILE:fua-opt>"
       --flang-root "${_fua_flang_root}"
   )
+
+  add_test(
+    NAME e2e_instrument_runtime
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_instrument_runtime.py"
+      --fua-extract "${CMAKE_SOURCE_DIR}/tools/fua-extract/fua_extract.py"
+      --fua-analyze "$<TARGET_FILE:fua-analyze>"
+      --fua-instrument "${CMAKE_SOURCE_DIR}/tools/fua-instrument/fua_instrument.py"
+      --fua-opt "$<TARGET_FILE:fua-opt>"
+      --flang-root "${_fua_flang_root}"
+  )
 endif()
