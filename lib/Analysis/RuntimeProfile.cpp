@@ -96,6 +96,8 @@ llvm::Expected<RuntimeProfile> loadRuntimeProfile(llvm::StringRef jsonPath) {
   if (auto s = root->getString("project_name"))
     prof.projectName = s->str();
   prof.mpiRank = static_cast<int>(jsonI64(*root, "mpi_rank", 0));
+  prof.interruptedBySignal =
+      static_cast<int>(jsonI64(*root, "interrupted_by_signal", 0));
   prof.totalProgramWallNs = jsonU64(*root, "total_program_wall_ns");
   prof.totalTrackedLoopWallNs = jsonU64(*root, "total_tracked_loop_wall_ns");
   prof.instrumentedLoops =
@@ -255,6 +257,7 @@ RuntimeFusionResult fuseRuntimeProfile(const WholeProgram &wp,
   res.loaded = true;
   res.profilePath = profile.sourcePath;
   res.mpiRank = profile.mpiRank;
+  res.interruptedBySignal = profile.interruptedBySignal;
   res.totalProgramWallNs = profile.totalProgramWallNs;
   res.totalTrackedLoopWallNs = profile.totalTrackedLoopWallNs;
   res.loopViews.resize(model.loops.size());

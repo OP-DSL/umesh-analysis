@@ -353,6 +353,7 @@ void emitJSONReport(const WholeProgram &wp,
       J.attributeObject("runtime_profile", [&] {
         J.attribute("profile_path", rtFusion->profilePath);
         J.attribute("mpi_rank", rtFusion->mpiRank);
+        J.attribute("interrupted_by_signal", rtFusion->interruptedBySignal);
         J.attribute("total_program_wall_ms",
                     static_cast<double>(rtFusion->totalProgramWallNs) / 1.0e6);
         J.attribute("total_tracked_loop_wall_ms",
@@ -655,6 +656,10 @@ void emitMarkdownReport(const WholeProgram &wp,
     os << "\n## 10. Runtime Execution Profile & Dynamic Equivalence\n\n";
     os << "| Metric | Value |\n|---|---:|\n";
     os << "| MPI rank sampled | " << rtFusion->mpiRank << " |\n";
+    if (rtFusion->interruptedBySignal != 0) {
+      os << "| Termination | Interrupted by signal "
+         << rtFusion->interruptedBySignal << " (partial run snapshot) |\n";
+    }
     os << "| Program wall time (ms) | "
        << llvm::format("%.2f",
                        static_cast<double>(rtFusion->totalProgramWallNs) / 1.0e6)

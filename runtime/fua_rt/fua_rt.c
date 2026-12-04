@@ -5,12 +5,15 @@
  * one-shot map value probes, and optional LD_PRELOAD heap regions in memory.
  *
  * Performs ZERO I/O during execution; dumps a single compact JSON file on
- * process exit (rank 0 only under MPI unless FUA_RT_ALL_RANKS=1).
+ * process exit (rank 0 only under MPI unless FUA_RT_ALL_RANKS=1), and also
+ * installs async-signal-safe handlers for SIGINT (Ctrl+C), SIGTERM (Slurm
+ * cancellation/timeout), and SIGUSR1 (live snapshot without terminating).
  *
  * Environment variables:
  *   FUA_RT_OUT=<path>        Output file (.json) or directory (default: ".")
  *   FUA_RT_ALL_RANKS=1       Write per-rank JSON files instead of rank 0 only
  *   FUA_RT_SAMPLE_MAPS=0     Disable one-shot integer map value probing
+ *   FUA_RT_NO_SIGNALS=1      Do not install SIGINT/SIGTERM/SIGUSR1 handlers
  *   FUA_RT_DISABLE=1         Disable all recording at runtime (kill-switch)
  *
 \*===----------------------------------------------------------------------===*/
@@ -20,9 +23,12 @@
 #include "fua_rt.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -158,12 +164,26 @@ typedef struct {
 /* Global state */
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_initialized = 0;
-static int g_disabled = 0;
+static volatile int g_initialized = 0;
+static volatile int g_disabled = 0;
 static int g_sample_maps = 1;
-static int g_dumped = 0;
+static int g_all_ranks = 0;
+static int g_install_signals = 1;
+static volatile int g_dumped = 0;
 static int g_mpi_rank = 0;
 static uint64_t g_prog_start_ns = 0;
+static char g_out_path[1024];
+static char g_out_tmp_path[1040];
+
+/* Signal-handling state (async-signal-safe) */
+static struct sigaction g_prev_sigint;
+static struct sigaction g_prev_sigterm;
+static int g_have_prev_sigint = 0;
+static int g_have_prev_sigterm = 0;
+static volatile sig_atomic_t g_in_signal_handler = 0;
+static volatile int g_pending_sig = 0;
+static volatile int g_pending_usr1 = 0;
+static volatile int g_signals_checked_post_init = 0;
 
 static fua_loop_stat_t *g_loops = NULL;
 static int32_t g_loops_cap = 0;
@@ -174,12 +194,52 @@ static fua_alloc_rec_t *g_allocs = NULL;
 static uint32_t g_alloc_count = 0;
 static uint64_t g_next_alloc_id = 1;
 
-/* Thread-local shadow stacks & probe accumulator */
+/* Thread-local shadow stacks, lock ownership flag & probe accumulator */
 static __thread fua_loop_frame_t tl_loop_stack[FUA_LOOP_STACK_MAX];
 static __thread int32_t tl_loop_depth = 0;
 static __thread fua_proc_frame_t tl_proc_stack[FUA_PROC_STACK_MAX];
 static __thread int32_t tl_proc_depth = 0;
 static __thread fua_probe_accum_t tl_probe;
+static __thread volatile sig_atomic_t tl_holds_lock = 0;
+
+static void fua_rt_dump_locked(int interrupted_sig, int allow_repeat);
+static void fua_restore_and_reraise(int sig);
+static void fua_install_signal_handlers(void);
+
+static inline void fua_lock(void) {
+  tl_holds_lock = 1;
+  __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  pthread_mutex_lock(&g_lock);
+}
+
+static inline void fua_unlock(void) {
+  pthread_mutex_unlock(&g_lock);
+  __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  tl_holds_lock = 0;
+  int usr1 = __atomic_exchange_n(&g_pending_usr1, 0, __ATOMIC_ACQ_REL);
+  if (usr1 != 0 && g_initialized && !g_disabled) {
+    tl_holds_lock = 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&g_lock);
+    fua_rt_dump_locked(0, /*allow_repeat=*/1);
+    pthread_mutex_unlock(&g_lock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tl_holds_lock = 0;
+  }
+  int sig = __atomic_exchange_n(&g_pending_sig, 0, __ATOMIC_ACQ_REL);
+  if (sig != 0) {
+    if (g_initialized && !g_disabled) {
+      tl_holds_lock = 1;
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+      pthread_mutex_lock(&g_lock);
+      fua_rt_dump_locked(sig, /*allow_repeat=*/0);
+      pthread_mutex_unlock(&g_lock);
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+      tl_holds_lock = 0;
+    }
+    fua_restore_and_reraise(sig);
+  }
+}
 
 static inline uint64_t fua_now_ns(void) {
   struct timespec ts;
@@ -202,6 +262,63 @@ static int detect_mpi_rank(void) {
   return 0;
 }
 
+static void prepare_output_path(void) {
+  const char *env = getenv("FUA_RT_OUT");
+  char rel_path[1024];
+  if (!env || env[0] == '\0') {
+    snprintf(rel_path, sizeof(rel_path), "fua_runtime_rank%d.json", g_mpi_rank);
+  } else {
+    size_t len = strlen(env);
+    int ends_json = (len >= 5 && strcmp(env + len - 5, ".json") == 0);
+    if (ends_json) {
+      if (g_mpi_rank == 0) {
+        snprintf(rel_path, sizeof(rel_path), "%s", env);
+      } else {
+        snprintf(rel_path, sizeof(rel_path), "%.*s_rank%d.json",
+                 (int)(len - 5), env, g_mpi_rank);
+      }
+    } else {
+      /* Directory path: ensure it exists at init time (never inside a signal). */
+      struct stat st;
+      if (stat(env, &st) != 0)
+        (void)mkdir(env, 0755);
+      if (env[len - 1] == '/')
+        snprintf(rel_path, sizeof(rel_path), "%sfua_runtime_rank%d.json", env,
+                 g_mpi_rank);
+      else
+        snprintf(rel_path, sizeof(rel_path), "%s/fua_runtime_rank%d.json", env,
+                 g_mpi_rank);
+    }
+  }
+  /* Resolve relative output paths against startup CWD so later chdir() calls
+   * cannot misplace the profile written on exit or Ctrl+C. */
+  if (rel_path[0] != '/') {
+    char cwd[512];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+      size_t cwd_len = strlen(cwd);
+      size_t rel_len = strlen(rel_path);
+      if (cwd_len + 1 + rel_len < sizeof(g_out_path)) {
+        memcpy(g_out_path, cwd, cwd_len);
+        g_out_path[cwd_len] = '/';
+        memcpy(g_out_path + cwd_len + 1, rel_path, rel_len + 1);
+      } else {
+        memcpy(g_out_path, rel_path, rel_len + 1);
+      }
+    } else {
+      memcpy(g_out_path, rel_path, strlen(rel_path) + 1);
+    }
+  } else {
+    memcpy(g_out_path, rel_path, strlen(rel_path) + 1);
+  }
+  size_t out_len = strlen(g_out_path);
+  if (out_len + 5 < sizeof(g_out_tmp_path)) {
+    memcpy(g_out_tmp_path, g_out_path, out_len);
+    memcpy(g_out_tmp_path + out_len, ".tmp", 5);
+  } else {
+    g_out_tmp_path[0] = '\0';
+  }
+}
+
 static void fua_rt_init_impl(void) {
   const char *dis = getenv("FUA_RT_DISABLE");
   if (dis && strcmp(dis, "1") == 0) {
@@ -213,8 +330,17 @@ static void fua_rt_init_impl(void) {
   if (sm && strcmp(sm, "0") == 0)
     g_sample_maps = 0;
 
+  const char *ar = getenv("FUA_RT_ALL_RANKS");
+  if (ar && strcmp(ar, "1") == 0)
+    g_all_ranks = 1;
+
+  const char *ns = getenv("FUA_RT_NO_SIGNALS");
+  if (ns && strcmp(ns, "1") == 0)
+    g_install_signals = 0;
+
   g_mpi_rank = detect_mpi_rank();
   g_prog_start_ns = fua_now_ns();
+  prepare_output_path();
 
   int32_t nloops = fua_rt_num_loops > 0 ? fua_rt_num_loops : 0;
   if (nloops > 0) {
@@ -234,10 +360,21 @@ static void fua_rt_init_impl(void) {
   }
 
   g_initialized = 1;
+  if (g_install_signals)
+    fua_install_signal_handlers();
 }
 
 static inline void fua_ensure_init(void) {
   pthread_once(&g_init_once, fua_rt_init_impl);
+  /* Re-check once after first Fortran hook in case Intel RTL / MPI_Init
+   * replaced the constructor-time SIGINT/SIGTERM handler at startup. */
+  if (g_install_signals && !g_disabled &&
+      !__atomic_load_n(&g_signals_checked_post_init, __ATOMIC_RELAXED)) {
+    if (__atomic_exchange_n(&g_signals_checked_post_init, 1,
+                            __ATOMIC_ACQ_REL) == 0) {
+      fua_install_signal_handlers();
+    }
+  }
 }
 
 static int64_t compute_trip_count(int64_t lb, int64_t ub, int64_t step) {
@@ -296,10 +433,17 @@ void fua_rt_track_alloc(uintptr_t ptr, uint64_t bytes) {
   fua_ensure_init();
   if (g_disabled)
     return;
-  pthread_mutex_lock(&g_lock);
-  if (!g_allocs) {
-    g_allocs =
+  /* Allocate the tracking table outside g_lock so no critical section ever
+   * invokes malloc/calloc while holding g_lock. */
+  fua_alloc_rec_t *fresh = NULL;
+  if (!__atomic_load_n(&g_allocs, __ATOMIC_ACQUIRE)) {
+    fresh =
         (fua_alloc_rec_t *)calloc(FUA_ALLOC_TABLE_CAP, sizeof(fua_alloc_rec_t));
+  }
+  fua_lock();
+  if (!g_allocs && fresh) {
+    __atomic_store_n(&g_allocs, fresh, __ATOMIC_RELEASE);
+    fresh = NULL;
   }
   if (g_allocs) {
     /* Reuse freed slot or append */
@@ -319,20 +463,22 @@ void fua_rt_track_alloc(uintptr_t ptr, uint64_t bytes) {
       g_allocs[slot].live = 1;
     }
   }
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
+  if (fresh)
+    free(fresh);
 }
 
 void fua_rt_track_free(uintptr_t ptr) {
   if (ptr == 0 || !g_initialized || g_disabled || !g_allocs)
     return;
-  pthread_mutex_lock(&g_lock);
+  fua_lock();
   for (uint32_t i = 0; i < g_alloc_count; ++i) {
     if (g_allocs[i].live && g_allocs[i].base == ptr) {
       g_allocs[i].live = 0;
       break;
     }
   }
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
 }
 
 void fua_rt_loop_enter(int32_t loop_idx, int64_t lb, int64_t ub, int64_t step) {
@@ -348,7 +494,7 @@ void fua_rt_loop_enter(int32_t loop_idx, int64_t lb, int64_t ub, int64_t step) {
   uint64_t ctx_hash = hash_proc_stack(ctx_procs, &ctx_depth);
 
   int32_t ctx_slot = -1;
-  pthread_mutex_lock(&g_lock);
+  fua_lock();
   fua_loop_stat_t *st = &g_loops[loop_idx];
   st->invocations++;
   if (trip > 0)
@@ -404,7 +550,7 @@ void fua_rt_loop_enter(int32_t loop_idx, int64_t lb, int64_t ub, int64_t step) {
       st->ctxs_overflow = 1;
     }
   }
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
 
   if (tl_loop_depth < FUA_LOOP_STACK_MAX) {
     tl_loop_stack[tl_loop_depth].loop_idx = loop_idx;
@@ -437,11 +583,11 @@ void fua_rt_loop_exit(int32_t loop_idx) {
   int32_t ctx_slot = tl_loop_stack[match].ctx_slot;
   tl_loop_depth = match;
 
-  pthread_mutex_lock(&g_lock);
+  fua_lock();
   g_loops[loop_idx].wall_ns += elapsed;
   if (ctx_slot >= 0 && ctx_slot < g_loops[loop_idx].num_ctxs)
     g_loops[loop_idx].ctxs[ctx_slot].wall_ns += elapsed;
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
 }
 
 void fua_rt_record_arg(int32_t loop_idx, int32_t slot, uintptr_t base_addr,
@@ -457,7 +603,7 @@ void fua_rt_record_arg(int32_t loop_idx, int32_t slot, uintptr_t base_addr,
   for (int32_t d = 0; d < FUA_MAX_DIMS; ++d)
     clean_dims[d] = (d < clamped_rank && dims) ? dims[d] : 0;
 
-  pthread_mutex_lock(&g_lock);
+  fua_lock();
   fua_arg_slot_t *as = &g_loops[loop_idx].args[slot];
   int found = 0;
   for (int32_t i = 0; i < as->num_obs; ++i) {
@@ -488,7 +634,7 @@ void fua_rt_record_arg(int32_t loop_idx, int32_t slot, uintptr_t base_addr,
       as->obs_overflow = 1;
     }
   }
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
 }
 
 void fua_rt_proc_enter(int32_t proc_idx) {
@@ -500,7 +646,7 @@ void fua_rt_proc_enter(int32_t proc_idx) {
   int32_t caller =
       (tl_proc_depth > 0) ? tl_proc_stack[tl_proc_depth - 1].proc_idx : -1;
 
-  pthread_mutex_lock(&g_lock);
+  fua_lock();
   g_procs[proc_idx].invocations++;
   if (caller >= 0 && caller < g_procs_cap) {
     fua_proc_stat_t *cp = &g_procs[caller];
@@ -518,7 +664,7 @@ void fua_rt_proc_enter(int32_t proc_idx) {
       cp->num_edges++;
     }
   }
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
 
   if (tl_proc_depth < FUA_PROC_STACK_MAX) {
     tl_proc_stack[tl_proc_depth].proc_idx = proc_idx;
@@ -554,9 +700,9 @@ void fua_rt_proc_exit(int32_t proc_idx) {
           : 0;
   tl_proc_depth = match;
 
-  pthread_mutex_lock(&g_lock);
+  fua_lock();
   g_procs[proc_idx].wall_ns += elapsed;
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
 }
 
 int32_t fua_rt_should_probe_map(int32_t loop_idx, int32_t slot) {
@@ -570,12 +716,12 @@ int32_t fua_rt_should_probe_map(int32_t loop_idx, int32_t slot) {
     return 0;
 
   int32_t claimed = 0;
-  pthread_mutex_lock(&g_lock);
+  fua_lock();
   if (!g_loops[loop_idx].args[slot].map_probe.probed) {
     g_loops[loop_idx].args[slot].map_probe.probed = 1;
     claimed = 1;
   }
-  pthread_mutex_unlock(&g_lock);
+  fua_unlock();
   return claimed;
 }
 
@@ -648,7 +794,7 @@ void fua_rt_probe_map_end(int32_t loop_idx, int32_t slot) {
          tl_probe.max_val == tl_probe.seen)
             ? 1
             : 0;
-    pthread_mutex_lock(&g_lock);
+    fua_lock();
     fua_map_probe_t *mp = &g_loops[loop_idx].args[slot].map_probe;
     mp->valid = 1;
     mp->rank = tl_probe.rank;
@@ -659,7 +805,7 @@ void fua_rt_probe_map_end(int32_t loop_idx, int32_t slot) {
     mp->has_zero = tl_probe.has_zero;
     mp->all_unique = all_unique;
     mp->is_permutation = is_perm;
-    pthread_mutex_unlock(&g_lock);
+    fua_unlock();
   }
   if (tl_probe.bitset) {
     free(tl_probe.bitset);
@@ -668,92 +814,199 @@ void fua_rt_probe_map_end(int32_t loop_idx, int32_t slot) {
   tl_probe.active = 0;
 }
 
-static void json_write_escaped(FILE *fp, const char *s) {
-  fputc('"', fp);
+/*===----------------------------------------------------------------------===*\
+ * Async-signal-safe POSIX buffered writer (zero malloc, zero stdio).
+ * Safe to invoke both on normal process exit and from SIGINT/SIGTERM/SIGUSR1.
+\*===----------------------------------------------------------------------===*/
+
+typedef struct {
+  int fd;
+  int err;
+  size_t pos;
+  size_t cap;
+  char *buf;
+} fua_wbuf_t;
+
+static void wb_init(fua_wbuf_t *wb, int fd, char *buf, size_t cap) {
+  wb->fd = fd;
+  wb->err = 0;
+  wb->pos = 0;
+  wb->cap = cap;
+  wb->buf = buf;
+}
+
+static void wb_flush(fua_wbuf_t *wb) {
+  if (wb->err || wb->pos == 0)
+    return;
+  size_t off = 0;
+  while (off < wb->pos) {
+    ssize_t n = write(wb->fd, wb->buf + off, wb->pos - off);
+    if (n > 0) {
+      off += (size_t)n;
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      wb->err = errno ? errno : EIO;
+      break;
+    }
+  }
+  wb->pos = 0;
+}
+
+static void wb_write(fua_wbuf_t *wb, const char *s, size_t len) {
+  if (wb->err || !s || len == 0)
+    return;
+  while (len > 0) {
+    size_t avail = wb->cap - wb->pos;
+    if (avail == 0) {
+      wb_flush(wb);
+      if (wb->err)
+        return;
+      avail = wb->cap;
+    }
+    size_t chunk = len < avail ? len : avail;
+    memcpy(wb->buf + wb->pos, s, chunk);
+    wb->pos += chunk;
+    s += chunk;
+    len -= chunk;
+  }
+}
+
+static void wb_putc(fua_wbuf_t *wb, char c) {
+  if (wb->err)
+    return;
+  if (wb->pos == wb->cap) {
+    wb_flush(wb);
+    if (wb->err)
+      return;
+  }
+  wb->buf[wb->pos++] = c;
+}
+
+static void wb_puts(fua_wbuf_t *wb, const char *s) {
+  if (!s)
+    return;
+  wb_write(wb, s, strlen(s));
+}
+
+static void wb_put_u64(fua_wbuf_t *wb, uint64_t v) {
+  char tmp[24];
+  size_t n = 0;
+  do {
+    tmp[n++] = (char)('0' + (v % 10ULL));
+    v /= 10ULL;
+  } while (v != 0ULL);
+  while (n > 0)
+    wb_putc(wb, tmp[--n]);
+}
+
+static void wb_put_i64(fua_wbuf_t *wb, int64_t v) {
+  if (v < 0) {
+    wb_putc(wb, '-');
+    /* Avoid signed overflow UB on INT64_MIN. */
+    uint64_t uv = (uint64_t)(-(v + 1)) + 1ULL;
+    wb_put_u64(wb, uv);
+  } else {
+    wb_put_u64(wb, (uint64_t)v);
+  }
+}
+
+static void wb_put_hex(fua_wbuf_t *wb, uint64_t v) {
+  static const char hex[] = "0123456789abcdef";
+  char tmp[16];
+  size_t n = 0;
+  do {
+    tmp[n++] = hex[v & 0xFULL];
+    v >>= 4;
+  } while (v != 0ULL);
+  while (n > 0)
+    wb_putc(wb, tmp[--n]);
+}
+
+static void wb_put_json_str(fua_wbuf_t *wb, const char *s) {
+  static const char hex[] = "0123456789abcdef";
+  wb_putc(wb, '"');
   if (s) {
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
       switch (*p) {
       case '"':
-        fputs("\\\"", fp);
+        wb_write(wb, "\\\"", 2);
         break;
       case '\\':
-        fputs("\\\\", fp);
+        wb_write(wb, "\\\\", 2);
         break;
       case '\n':
-        fputs("\\n", fp);
+        wb_write(wb, "\\n", 2);
         break;
       case '\r':
-        fputs("\\r", fp);
+        wb_write(wb, "\\r", 2);
         break;
       case '\t':
-        fputs("\\t", fp);
+        wb_write(wb, "\\t", 2);
         break;
       default:
-        if (*p < 0x20)
-          fprintf(fp, "\\u%04x", (unsigned)*p);
-        else
-          fputc((int)*p, fp);
+        if (*p < 0x20U) {
+          char esc[6];
+          esc[0] = '\\';
+          esc[1] = 'u';
+          esc[2] = '0';
+          esc[3] = '0';
+          esc[4] = hex[(*p >> 4) & 0xFU];
+          esc[5] = hex[*p & 0xFU];
+          wb_write(wb, esc, 6);
+        } else {
+          wb_putc(wb, (char)*p);
+        }
       }
     }
   }
-  fputc('"', fp);
+  wb_putc(wb, '"');
 }
 
-static void build_output_path(char *buf, size_t cap) {
-  const char *env = getenv("FUA_RT_OUT");
-  if (!env || env[0] == '\0') {
-    snprintf(buf, cap, "fua_runtime_rank%d.json", g_mpi_rank);
-    return;
-  }
-  size_t len = strlen(env);
-  int ends_json = (len >= 5 && strcmp(env + len - 5, ".json") == 0);
-  if (ends_json) {
-    if (g_mpi_rank == 0) {
-      snprintf(buf, cap, "%s", env);
-    } else {
-      snprintf(buf, cap, "%.*s_rank%d.json", (int)(len - 5), env, g_mpi_rank);
-    }
-    return;
-  }
-  /* Directory path */
-  struct stat st;
-  if (stat(env, &st) != 0)
-    mkdir(env, 0755);
-  if (env[len - 1] == '/')
-    snprintf(buf, cap, "%sfua_runtime_rank%d.json", env, g_mpi_rank);
-  else
-    snprintf(buf, cap, "%s/fua_runtime_rank%d.json", env, g_mpi_rank);
+static void wb_put_ms_2dp(fua_wbuf_t *wb, uint64_t ns) {
+  uint64_t centi_ms = (ns + 5000ULL) / 10000ULL;
+  uint64_t whole = centi_ms / 100ULL;
+  uint64_t frac = centi_ms % 100ULL;
+  wb_put_u64(wb, whole);
+  wb_putc(wb, '.');
+  wb_putc(wb, (char)('0' + (frac / 10ULL)));
+  wb_putc(wb, (char)('0' + (frac % 10ULL)));
 }
 
-void fua_rt_dump_now(void) {
-  if (!g_initialized || g_disabled)
-    return;
+static int32_t clamp_i32(int32_t v, int32_t hi) {
+  if (v < 0)
+    return 0;
+  return v > hi ? hi : v;
+}
 
-  pthread_mutex_lock(&g_lock);
-  if (g_dumped) {
-    pthread_mutex_unlock(&g_lock);
+/* Async-signal-safe JSON dumper. Caller holds g_lock (except best-effort
+ * fallback after timeout in signal context). */
+static void fua_rt_dump_locked(int interrupted_sig, int allow_repeat) {
+  if (!allow_repeat && g_dumped)
     return;
-  }
-  g_dumped = 1;
+  if (!allow_repeat)
+    g_dumped = 1;
 
-  const char *all_ranks = getenv("FUA_RT_ALL_RANKS");
-  if (g_mpi_rank != 0 && !(all_ranks && strcmp(all_ranks, "1") == 0)) {
-    pthread_mutex_unlock(&g_lock);
+  if (g_mpi_rank != 0 && !g_all_ranks)
     return;
-  }
 
   uint64_t prog_end_ns = fua_now_ns();
   uint64_t total_prog_ns =
       (prog_end_ns >= g_prog_start_ns) ? (prog_end_ns - g_prog_start_ns) : 0;
 
-  char out_path[1024];
-  build_output_path(out_path, sizeof(out_path));
-
-  FILE *fp = fopen(out_path, "w");
-  if (!fp) {
-    fprintf(stderr, "[fua-rt] error: cannot open '%s' for writing: %s\n",
-            out_path, strerror(errno));
-    pthread_mutex_unlock(&g_lock);
+  const char *write_path =
+      (g_out_tmp_path[0] != '\0') ? g_out_tmp_path : g_out_path;
+  int fd = open(write_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    char ebuf[512];
+    fua_wbuf_t ew;
+    wb_init(&ew, STDERR_FILENO, ebuf, sizeof(ebuf));
+    wb_puts(&ew, "[fua-rt] error: cannot open '");
+    wb_puts(&ew, write_path);
+    wb_puts(&ew, "' for writing (errno=");
+    wb_put_i64(&ew, (int64_t)errno);
+    wb_puts(&ew, ")\n");
+    wb_flush(&ew);
     return;
   }
 
@@ -771,188 +1024,480 @@ void fua_rt_dump_now(void) {
       exercised_procs++;
   }
 
-  fprintf(fp, "{\n");
-  fprintf(fp, "  \"schema_version\": 1,\n");
-  fprintf(fp, "  \"project_name\": ");
-  json_write_escaped(fp, fua_rt_project_name);
-  fprintf(fp, ",\n");
-  fprintf(fp, "  \"mpi_rank\": %d,\n", g_mpi_rank);
-  fprintf(fp, "  \"pid\": %ld,\n", (long)getpid());
-  fprintf(fp, "  \"total_program_wall_ns\": %" PRIu64 ",\n", total_prog_ns);
-  fprintf(fp, "  \"total_tracked_loop_wall_ns\": %" PRIu64 ",\n",
-          tracked_loop_ns);
-  fprintf(fp, "  \"instrumented_loops\": %d,\n", g_loops_cap);
-  fprintf(fp, "  \"exercised_loops\": %d,\n", exercised_loops);
-  fprintf(fp, "  \"instrumented_procs\": %d,\n", g_procs_cap);
-  fprintf(fp, "  \"exercised_procs\": %d,\n", exercised_procs);
+  char io_buf[16384];
+  fua_wbuf_t wb;
+  wb_init(&wb, fd, io_buf, sizeof(io_buf));
+
+  wb_puts(&wb, "{\n");
+  wb_puts(&wb, "  \"schema_version\": 1,\n");
+  wb_puts(&wb, "  \"project_name\": ");
+  wb_put_json_str(&wb, fua_rt_project_name);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"mpi_rank\": ");
+  wb_put_i64(&wb, (int64_t)g_mpi_rank);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"pid\": ");
+  wb_put_i64(&wb, (int64_t)getpid());
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"interrupted_by_signal\": ");
+  wb_put_i64(&wb, (int64_t)interrupted_sig);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"total_program_wall_ns\": ");
+  wb_put_u64(&wb, total_prog_ns);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"total_tracked_loop_wall_ns\": ");
+  wb_put_u64(&wb, tracked_loop_ns);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"instrumented_loops\": ");
+  wb_put_i64(&wb, (int64_t)g_loops_cap);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"exercised_loops\": ");
+  wb_put_i64(&wb, (int64_t)exercised_loops);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"instrumented_procs\": ");
+  wb_put_i64(&wb, (int64_t)g_procs_cap);
+  wb_puts(&wb, ",\n");
+  wb_puts(&wb, "  \"exercised_procs\": ");
+  wb_put_i64(&wb, (int64_t)exercised_procs);
+  wb_puts(&wb, ",\n");
 
   /* Procedures */
-  fprintf(fp, "  \"procedures\": [\n");
+  wb_puts(&wb, "  \"procedures\": [\n");
   int first_proc = 1;
   for (int32_t i = 0; i < g_procs_cap; ++i) {
     const fua_proc_stat_t *ps = &g_procs[i];
     const fua_rt_proc_meta_t *pm = &fua_rt_proc_table[i];
     if (!first_proc)
-      fprintf(fp, ",\n");
+      wb_puts(&wb, ",\n");
     first_proc = 0;
-    fprintf(fp, "    {\"proc_idx\": %d, \"sym_name\": ", i);
-    json_write_escaped(fp, pm->sym_name);
-    fprintf(fp, ", \"display_name\": ");
-    json_write_escaped(fp, pm->display_name);
-    fprintf(fp, ", \"rel_path\": ");
-    json_write_escaped(fp, pm->rel_path);
-    fprintf(fp, ", \"source_line\": %d, \"invocations\": %" PRIu64
-                ", \"wall_ns\": %" PRIu64 ", \"callees\": [",
-            pm->source_line, ps->invocations, ps->wall_ns);
-    for (int32_t e = 0; e < ps->num_edges; ++e) {
+    wb_puts(&wb, "    {\"proc_idx\": ");
+    wb_put_i64(&wb, (int64_t)i);
+    wb_puts(&wb, ", \"sym_name\": ");
+    wb_put_json_str(&wb, pm->sym_name);
+    wb_puts(&wb, ", \"display_name\": ");
+    wb_put_json_str(&wb, pm->display_name);
+    wb_puts(&wb, ", \"rel_path\": ");
+    wb_put_json_str(&wb, pm->rel_path);
+    wb_puts(&wb, ", \"source_line\": ");
+    wb_put_i64(&wb, (int64_t)pm->source_line);
+    wb_puts(&wb, ", \"invocations\": ");
+    wb_put_u64(&wb, ps->invocations);
+    wb_puts(&wb, ", \"wall_ns\": ");
+    wb_put_u64(&wb, ps->wall_ns);
+    wb_puts(&wb, ", \"callees\": [");
+    int32_t nedges = clamp_i32(ps->num_edges, FUA_MAX_EDGES_PER_PROC);
+    for (int32_t e = 0; e < nedges; ++e) {
       if (e > 0)
-        fprintf(fp, ", ");
-      fprintf(fp, "{\"callee_idx\": %d, \"count\": %" PRIu64 "}",
-              ps->edges[e].callee_idx, ps->edges[e].count);
+        wb_puts(&wb, ", ");
+      wb_puts(&wb, "{\"callee_idx\": ");
+      wb_put_i64(&wb, (int64_t)ps->edges[e].callee_idx);
+      wb_puts(&wb, ", \"count\": ");
+      wb_put_u64(&wb, ps->edges[e].count);
+      wb_putc(&wb, '}');
     }
-    fprintf(fp, "]}");
+    wb_puts(&wb, "]}");
   }
-  fprintf(fp, "\n  ],\n");
+  wb_puts(&wb, "\n  ],\n");
 
   /* Loops */
-  fprintf(fp, "  \"loops\": [\n");
+  wb_puts(&wb, "  \"loops\": [\n");
   int first_loop = 1;
   for (int32_t i = 0; i < g_loops_cap; ++i) {
     const fua_loop_stat_t *ls = &g_loops[i];
     const fua_rt_loop_meta_t *lm = &fua_rt_loop_table[i];
     if (!first_loop)
-      fprintf(fp, ",\n");
+      wb_puts(&wb, ",\n");
     first_loop = 0;
-    fprintf(fp, "    {\n");
-    fprintf(fp, "      \"loop_idx\": %d,\n", i);
-    fprintf(fp, "      \"loop_id\": ");
-    json_write_escaped(fp, lm->loop_id);
-    fprintf(fp, ",\n");
-    fprintf(fp, "      \"enclosing_func\": ");
-    json_write_escaped(fp, lm->enclosing_func);
-    fprintf(fp, ",\n");
-    fprintf(fp, "      \"rel_path\": ");
-    json_write_escaped(fp, lm->rel_path);
-    fprintf(fp, ",\n");
-    fprintf(fp, "      \"source_line\": %d,\n", lm->source_line);
-    fprintf(fp, "      \"exercised\": %s,\n",
-            ls->invocations > 0 ? "true" : "false");
-    fprintf(fp, "      \"invocations\": %" PRIu64 ",\n", ls->invocations);
-    fprintf(fp, "      \"total_iters\": %" PRIu64 ",\n", ls->total_iters);
-    fprintf(fp, "      \"min_trip\": %" PRId64 ",\n",
-            ls->invocations > 0 ? ls->min_trip : 0);
-    fprintf(fp, "      \"max_trip\": %" PRId64 ",\n", ls->max_trip);
-    fprintf(fp, "      \"wall_ns\": %" PRIu64 ",\n", ls->wall_ns);
+    wb_puts(&wb, "    {\n");
+    wb_puts(&wb, "      \"loop_idx\": ");
+    wb_put_i64(&wb, (int64_t)i);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"loop_id\": ");
+    wb_put_json_str(&wb, lm->loop_id);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"enclosing_func\": ");
+    wb_put_json_str(&wb, lm->enclosing_func);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"rel_path\": ");
+    wb_put_json_str(&wb, lm->rel_path);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"source_line\": ");
+    wb_put_i64(&wb, (int64_t)lm->source_line);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"exercised\": ");
+    wb_puts(&wb, ls->invocations > 0 ? "true" : "false");
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"invocations\": ");
+    wb_put_u64(&wb, ls->invocations);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"total_iters\": ");
+    wb_put_u64(&wb, ls->total_iters);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"min_trip\": ");
+    wb_put_i64(&wb, ls->invocations > 0 ? ls->min_trip : 0);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"max_trip\": ");
+    wb_put_i64(&wb, ls->max_trip);
+    wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"wall_ns\": ");
+    wb_put_u64(&wb, ls->wall_ns);
+    wb_puts(&wb, ",\n");
 
     /* Bounds */
-    fprintf(fp, "      \"bounds\": [");
-    for (int32_t b = 0; b < ls->num_bounds; ++b) {
+    wb_puts(&wb, "      \"bounds\": [");
+    int32_t nbounds = clamp_i32(ls->num_bounds, FUA_MAX_BOUNDS);
+    for (int32_t b = 0; b < nbounds; ++b) {
       if (b > 0)
-        fprintf(fp, ", ");
-      fprintf(fp,
-              "{\"lb\": %" PRId64 ", \"ub\": %" PRId64 ", \"step\": %" PRId64
-              ", \"trip\": %" PRId64 ", \"count\": %" PRIu64 "}",
-              ls->bounds[b].lb, ls->bounds[b].ub, ls->bounds[b].step,
-              ls->bounds[b].trip, ls->bounds[b].count);
+        wb_puts(&wb, ", ");
+      wb_puts(&wb, "{\"lb\": ");
+      wb_put_i64(&wb, ls->bounds[b].lb);
+      wb_puts(&wb, ", \"ub\": ");
+      wb_put_i64(&wb, ls->bounds[b].ub);
+      wb_puts(&wb, ", \"step\": ");
+      wb_put_i64(&wb, ls->bounds[b].step);
+      wb_puts(&wb, ", \"trip\": ");
+      wb_put_i64(&wb, ls->bounds[b].trip);
+      wb_puts(&wb, ", \"count\": ");
+      wb_put_u64(&wb, ls->bounds[b].count);
+      wb_putc(&wb, '}');
     }
-    fprintf(fp, "],\n");
+    wb_puts(&wb, "],\n");
 
     /* Call contexts */
-    fprintf(fp, "      \"call_contexts\": [");
-    for (int32_t c = 0; c < ls->num_ctxs; ++c) {
+    wb_puts(&wb, "      \"call_contexts\": [");
+    int32_t nctxs = clamp_i32(ls->num_ctxs, FUA_MAX_CTXS);
+    for (int32_t c = 0; c < nctxs; ++c) {
       if (c > 0)
-        fprintf(fp, ", ");
-      fprintf(fp, "{\"invocations\": %" PRIu64 ", \"wall_ns\": %" PRIu64
-                  ", \"stack\": [",
-              ls->ctxs[c].invocations, ls->ctxs[c].wall_ns);
-      for (int32_t k = 0; k < ls->ctxs[c].depth; ++k) {
+        wb_puts(&wb, ", ");
+      wb_puts(&wb, "{\"invocations\": ");
+      wb_put_u64(&wb, ls->ctxs[c].invocations);
+      wb_puts(&wb, ", \"wall_ns\": ");
+      wb_put_u64(&wb, ls->ctxs[c].wall_ns);
+      wb_puts(&wb, ", \"stack\": [");
+      int32_t depth = clamp_i32(ls->ctxs[c].depth, FUA_MAX_CTX_DEPTH);
+      for (int32_t k = 0; k < depth; ++k) {
         if (k > 0)
-          fprintf(fp, ", ");
+          wb_puts(&wb, ", ");
         int32_t pid = ls->ctxs[c].procs[k];
-        if (pid >= 0 && pid < g_procs_cap)
-          json_write_escaped(fp, fua_rt_proc_table[pid].display_name);
-        else
-          fprintf(fp, "\"proc_%d\"", pid);
+        if (pid >= 0 && pid < g_procs_cap) {
+          wb_put_json_str(&wb, fua_rt_proc_table[pid].display_name);
+        } else {
+          wb_puts(&wb, "\"proc_");
+          wb_put_i64(&wb, (int64_t)pid);
+          wb_putc(&wb, '"');
+        }
       }
-      fprintf(fp, "]}");
+      wb_puts(&wb, "]}");
     }
-    fprintf(fp, "],\n");
+    wb_puts(&wb, "],\n");
 
     /* Arguments */
-    fprintf(fp, "      \"args\": [");
+    wb_puts(&wb, "      \"args\": [");
     int first_arg = 1;
-    int32_t nargs = lm->num_args < FUA_MAX_ARGS ? lm->num_args : FUA_MAX_ARGS;
+    int32_t nargs = clamp_i32(lm->num_args, FUA_MAX_ARGS);
     for (int32_t a = 0; a < nargs; ++a) {
       const fua_arg_slot_t *as = &ls->args[a];
-      if (as->num_obs == 0 && !as->map_probe.valid)
+      int32_t nobs = clamp_i32(as->num_obs, FUA_MAX_ARG_OBS);
+      if (nobs == 0 && !as->map_probe.valid)
         continue;
       if (!first_arg)
-        fprintf(fp, ", ");
+        wb_puts(&wb, ", ");
       first_arg = 0;
       const fua_rt_arg_meta_t *am = &lm->args[a];
-      fprintf(fp, "{\"slot\": %d, \"local_expr\": ", a);
-      json_write_escaped(fp, am->local_expr);
-      fprintf(fp, ", \"target_name\": ");
-      json_write_escaped(fp, am->target_name);
-      fprintf(fp, ", \"target_key\": ");
-      json_write_escaped(fp, am->target_key);
-      fprintf(fp, ", \"is_map\": %s, \"observations\": [",
-              am->is_map ? "true" : "false");
-      for (int32_t o = 0; o < as->num_obs; ++o) {
+      wb_puts(&wb, "{\"slot\": ");
+      wb_put_i64(&wb, (int64_t)a);
+      wb_puts(&wb, ", \"local_expr\": ");
+      wb_put_json_str(&wb, am->local_expr);
+      wb_puts(&wb, ", \"target_name\": ");
+      wb_put_json_str(&wb, am->target_name);
+      wb_puts(&wb, ", \"target_key\": ");
+      wb_put_json_str(&wb, am->target_key);
+      wb_puts(&wb, ", \"is_map\": ");
+      wb_puts(&wb, am->is_map ? "true" : "false");
+      wb_puts(&wb, ", \"observations\": [");
+      for (int32_t o = 0; o < nobs; ++o) {
         const fua_arg_obs_t *ob = &as->obs[o];
         if (o > 0)
-          fprintf(fp, ", ");
-        fprintf(fp,
-                "{\"addr\": \"0x%" PRIxPTR "\", \"addr_u64\": %" PRIu64
-                ", \"total_elems\": %" PRId64 ", \"elem_bytes\": %d"
-                ", \"rank\": %d, \"dims\": [",
-                ob->addr, (uint64_t)ob->addr, ob->total_elems, ob->elem_bytes,
-                ob->rank);
-        for (int32_t d = 0; d < ob->rank; ++d) {
+          wb_puts(&wb, ", ");
+        wb_puts(&wb, "{\"addr\": \"0x");
+        wb_put_hex(&wb, (uint64_t)ob->addr);
+        wb_puts(&wb, "\", \"addr_u64\": ");
+        wb_put_u64(&wb, (uint64_t)ob->addr);
+        wb_puts(&wb, ", \"total_elems\": ");
+        wb_put_i64(&wb, ob->total_elems);
+        wb_puts(&wb, ", \"elem_bytes\": ");
+        wb_put_i64(&wb, (int64_t)ob->elem_bytes);
+        wb_puts(&wb, ", \"rank\": ");
+        int32_t rk = clamp_i32(ob->rank, FUA_MAX_DIMS);
+        wb_put_i64(&wb, (int64_t)rk);
+        wb_puts(&wb, ", \"dims\": [");
+        for (int32_t d = 0; d < rk; ++d) {
           if (d > 0)
-            fprintf(fp, ", ");
-          fprintf(fp, "%" PRId64, ob->dims[d]);
+            wb_puts(&wb, ", ");
+          wb_put_i64(&wb, ob->dims[d]);
         }
-        fprintf(fp, "], \"count\": %" PRIu64, ob->count);
+        wb_puts(&wb, "], \"count\": ");
+        wb_put_u64(&wb, ob->count);
         if (ob->alloc_id != 0) {
-          fprintf(fp,
-                  ", \"alloc_id\": %" PRIu64 ", \"alloc_base_u64\": %" PRIu64
-                  ", \"alloc_bytes\": %" PRIu64 ", \"alloc_offset\": %" PRIu64,
-                  ob->alloc_id, (uint64_t)ob->alloc_base, ob->alloc_bytes,
-                  ob->alloc_offset);
+          wb_puts(&wb, ", \"alloc_id\": ");
+          wb_put_u64(&wb, ob->alloc_id);
+          wb_puts(&wb, ", \"alloc_base_u64\": ");
+          wb_put_u64(&wb, (uint64_t)ob->alloc_base);
+          wb_puts(&wb, ", \"alloc_bytes\": ");
+          wb_put_u64(&wb, ob->alloc_bytes);
+          wb_puts(&wb, ", \"alloc_offset\": ");
+          wb_put_u64(&wb, ob->alloc_offset);
         }
-        fprintf(fp, "}");
+        wb_putc(&wb, '}');
       }
-      fprintf(fp, "]");
+      wb_putc(&wb, ']');
       if (as->map_probe.valid) {
         const fua_map_probe_t *mp = &as->map_probe;
-        fprintf(fp,
-                ", \"map_probe\": {\"rank\": %d, \"count\": %" PRId64
-                ", \"min_val\": %" PRId64 ", \"max_val\": %" PRId64
-                ", \"has_negative\": %s, \"has_zero\": %s"
-                ", \"all_unique\": %s, \"is_permutation\": %s}",
-                mp->rank, mp->count, mp->min_val, mp->max_val,
-                mp->has_negative ? "true" : "false",
-                mp->has_zero ? "true" : "false",
-                mp->all_unique ? "true" : "false",
-                mp->is_permutation ? "true" : "false");
+        wb_puts(&wb, ", \"map_probe\": {\"rank\": ");
+        wb_put_i64(&wb, (int64_t)mp->rank);
+        wb_puts(&wb, ", \"count\": ");
+        wb_put_i64(&wb, mp->count);
+        wb_puts(&wb, ", \"min_val\": ");
+        wb_put_i64(&wb, mp->min_val);
+        wb_puts(&wb, ", \"max_val\": ");
+        wb_put_i64(&wb, mp->max_val);
+        wb_puts(&wb, ", \"has_negative\": ");
+        wb_puts(&wb, mp->has_negative ? "true" : "false");
+        wb_puts(&wb, ", \"has_zero\": ");
+        wb_puts(&wb, mp->has_zero ? "true" : "false");
+        wb_puts(&wb, ", \"all_unique\": ");
+        wb_puts(&wb, mp->all_unique ? "true" : "false");
+        wb_puts(&wb, ", \"is_permutation\": ");
+        wb_puts(&wb, mp->is_permutation ? "true" : "false");
+        wb_putc(&wb, '}');
       }
-      fprintf(fp, "}");
+      wb_putc(&wb, '}');
     }
-    fprintf(fp, "]\n");
-    fprintf(fp, "    }");
+    wb_puts(&wb, "]\n");
+    wb_puts(&wb, "    }");
   }
-  fprintf(fp, "\n  ]\n");
-  fprintf(fp, "}\n");
-  fclose(fp);
+  wb_puts(&wb, "\n  ]\n");
+  wb_puts(&wb, "}\n");
+  wb_flush(&wb);
 
-  fprintf(stderr,
-          "[fua-rt] Wrote runtime profile -> %s (%d/%d loops exercised, "
-          "%.2f ms tracked loop time)\n",
-          out_path, exercised_loops, g_loops_cap,
-          (double)tracked_loop_ns / 1.0e6);
+  int write_err = wb.err;
+  if (close(fd) != 0 && write_err == 0)
+    write_err = errno ? errno : EIO;
 
-  pthread_mutex_unlock(&g_lock);
+  if (write_err != 0) {
+    if (write_path == g_out_tmp_path)
+      (void)unlink(g_out_tmp_path);
+    char ebuf[512];
+    fua_wbuf_t ew;
+    wb_init(&ew, STDERR_FILENO, ebuf, sizeof(ebuf));
+    wb_puts(&ew, "[fua-rt] error: failed writing '");
+    wb_puts(&ew, g_out_path);
+    wb_puts(&ew, "' (errno=");
+    wb_put_i64(&ew, (int64_t)write_err);
+    wb_puts(&ew, ")\n");
+    wb_flush(&ew);
+    return;
+  }
+
+  if (write_path == g_out_tmp_path) {
+    if (rename(g_out_tmp_path, g_out_path) != 0) {
+      int rerr = errno;
+      (void)unlink(g_out_tmp_path);
+      char ebuf[512];
+      fua_wbuf_t ew;
+      wb_init(&ew, STDERR_FILENO, ebuf, sizeof(ebuf));
+      wb_puts(&ew, "[fua-rt] error: failed renaming temp profile to '");
+      wb_puts(&ew, g_out_path);
+      wb_puts(&ew, "' (errno=");
+      wb_put_i64(&ew, (int64_t)rerr);
+      wb_puts(&ew, ")\n");
+      wb_flush(&ew);
+      return;
+    }
+  }
+
+  char mbuf[512];
+  fua_wbuf_t mw;
+  wb_init(&mw, STDERR_FILENO, mbuf, sizeof(mbuf));
+  if (interrupted_sig > 0) {
+    wb_puts(&mw, "[fua-rt] Caught signal ");
+    wb_put_i64(&mw, (int64_t)interrupted_sig);
+    wb_puts(&mw, "; wrote runtime profile -> ");
+  } else if (allow_repeat) {
+    wb_puts(&mw, "[fua-rt] Caught SIGUSR1; wrote live snapshot -> ");
+  } else {
+    wb_puts(&mw, "[fua-rt] Wrote runtime profile -> ");
+  }
+  wb_puts(&mw, g_out_path);
+  wb_puts(&mw, " (");
+  wb_put_i64(&mw, (int64_t)exercised_loops);
+  wb_putc(&mw, '/');
+  wb_put_i64(&mw, (int64_t)g_loops_cap);
+  wb_puts(&mw, " loops exercised, ");
+  wb_put_ms_2dp(&mw, tracked_loop_ns);
+  wb_puts(&mw, " ms tracked loop time)\n");
+  wb_flush(&mw);
+}
+
+void fua_rt_dump_now(void) {
+  if (!g_initialized || g_disabled)
+    return;
+  fua_lock();
+  fua_rt_dump_locked(0, /*allow_repeat=*/0);
+  fua_unlock();
+}
+
+static void fua_rt_signal_handler(int sig);
+
+static void fua_restore_and_reraise(int sig) {
+  const struct sigaction *prev = NULL;
+  if (sig == SIGINT && g_have_prev_sigint)
+    prev = &g_prev_sigint;
+  else if (sig == SIGTERM && g_have_prev_sigterm)
+    prev = &g_prev_sigterm;
+
+  int is_prev_valid = 0;
+  if (prev) {
+    if (prev->sa_flags & SA_SIGINFO)
+      is_prev_valid = 1;
+    else if (prev->sa_handler != SIG_IGN &&
+             prev->sa_handler != fua_rt_signal_handler)
+      is_prev_valid = 1;
+  }
+  if (is_prev_valid) {
+    (void)sigaction(sig, prev, NULL);
+  } else {
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    (void)sigaction(sig, &dfl, NULL);
+  }
+
+  sigset_t unblock;
+  sigemptyset(&unblock);
+  sigaddset(&unblock, sig);
+  (void)sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+
+  (void)raise(sig);
+}
+
+static void fua_rt_signal_handler(int sig) {
+  int saved_errno = errno;
+
+  if (!g_initialized || g_disabled) {
+    if (sig != SIGUSR1)
+      fua_restore_and_reraise(sig);
+    errno = saved_errno;
+    return;
+  }
+
+  /* Live non-terminating snapshot (kill -USR1 / scancel --signal=USR1). */
+  if (sig == SIGUSR1) {
+    if (tl_holds_lock || pthread_mutex_trylock(&g_lock) != 0) {
+      __atomic_store_n(&g_pending_usr1, 1, __ATOMIC_RELEASE);
+    } else {
+      tl_holds_lock = 1;
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+      fua_rt_dump_locked(0, /*allow_repeat=*/1);
+      pthread_mutex_unlock(&g_lock);
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+      tl_holds_lock = 0;
+    }
+    errno = saved_errno;
+    return;
+  }
+
+  /* Terminal signals: SIGINT (Ctrl+C) and SIGTERM (Slurm timeout/cancel). */
+  if (__atomic_exchange_n(&g_in_signal_handler, 1, __ATOMIC_SEQ_CST) != 0) {
+    /* Second Ctrl+C while dumping -> terminate immediately with SIG_DFL. */
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    (void)sigaction(sig, &dfl, NULL);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, sig);
+    (void)sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+    (void)raise(sig);
+    _exit(128 + sig);
+  }
+
+  /* If this exact thread holds g_lock (critical section is ~50 ns), defer the
+   * dump + reraise to fua_unlock() so we never self-deadlock. */
+  if (tl_holds_lock) {
+    __atomic_store_n(&g_pending_sig, sig, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_in_signal_handler, 0, __ATOMIC_RELEASE);
+    errno = saved_errno;
+    return;
+  }
+
+  /* Wait briefly if another thread holds g_lock, then dump safely. */
+  int locked = 0;
+  for (int attempt = 0; attempt < 5000; ++attempt) {
+    if (pthread_mutex_trylock(&g_lock) == 0) {
+      locked = 1;
+      break;
+    }
+    sched_yield();
+  }
+  if (locked) {
+    tl_holds_lock = 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    fua_rt_dump_locked(sig, /*allow_repeat=*/0);
+    pthread_mutex_unlock(&g_lock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tl_holds_lock = 0;
+  } else {
+    /* Best-effort clamped dump if another thread froze while holding g_lock. */
+    fua_rt_dump_locked(sig, /*allow_repeat=*/0);
+  }
+
+  __atomic_store_n(&g_in_signal_handler, 0, __ATOMIC_RELEASE);
+  fua_restore_and_reraise(sig);
+  errno = saved_errno;
+}
+
+static void fua_install_one_signal(int sig, struct sigaction *prev_out,
+                                   int *have_prev, int only_if_dfl, int flags) {
+  struct sigaction cur;
+  if (sigaction(sig, NULL, &cur) != 0)
+    return;
+  if (!(cur.sa_flags & SA_SIGINFO)) {
+    if (cur.sa_handler == fua_rt_signal_handler)
+      return;
+    if (cur.sa_handler == SIG_IGN)
+      return;
+    if (only_if_dfl && cur.sa_handler != SIG_DFL)
+      return;
+  } else if (only_if_dfl) {
+    return;
+  }
+
+  if (prev_out && have_prev) {
+    *prev_out = cur;
+    *have_prev = 1;
+  }
+
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = fua_rt_signal_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = flags;
+  (void)sigaction(sig, &sa, NULL);
+}
+
+static void fua_install_signal_handlers(void) {
+  fua_install_one_signal(SIGINT, &g_prev_sigint, &g_have_prev_sigint,
+                         /*only_if_dfl=*/0, 0);
+  fua_install_one_signal(SIGTERM, &g_prev_sigterm, &g_have_prev_sigterm,
+                         /*only_if_dfl=*/0, 0);
+  fua_install_one_signal(SIGUSR1, NULL, NULL, /*only_if_dfl=*/1, SA_RESTART);
+}
+
+__attribute__((constructor)) static void fua_rt_ctor(void) {
+  pthread_once(&g_init_once, fua_rt_init_impl);
 }
 
 __attribute__((destructor)) static void fua_rt_fini(void) {

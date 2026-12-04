@@ -199,9 +199,12 @@ FC=ftn CC=cc "${STAGED_DIR}/fua_rt/build_fua_rt.sh"
 #   Fortran flag: -I${STAGED_DIR}/fua_rt
 #   Link flag:    ${STAGED_DIR}/fua_rt/libfua_rt.a -lpthread
 
-# 3d. Run your configuration (zero runtime I/O; rank 0 dumps JSON automatically on exit):
+# 3d. Run your configuration (zero runtime I/O; rank 0 dumps JSON on normal exit,
+# Ctrl+C / SIGINT, Slurm SIGTERM, or live snapshot on SIGUSR1):
 mkdir -p "${OUT_DIR}/runtime"
 FUA_RT_OUT="${OUT_DIR}/runtime" srun ./your_app <args>
+# Tip: interrupt early with Ctrl+C (SIGINT), scancel --signal=TERM <jobid>, or grab a
+# live non-terminating snapshot with scancel --signal=USR1 <jobid> (or kill -USR1 <pid>).
 # Optional: prepend LD_PRELOAD="${STAGED_DIR}/fua_rt/libfua_rt_preload.so" to track raw WORK/malloc pools.
 
 # 3e. Fuse runtime execution counts, wall times, pointer aliases, set equivalences & map probes:
@@ -224,6 +227,7 @@ Runtime environment variables supported by `libfua_rt`:
 - `FUA_RT_OUT=<dir_or_json>`: Where to write `fua_runtime_rank0.json` (default: current directory).
 - `FUA_RT_ALL_RANKS=1`: Dump one JSON per MPI rank instead of rank 0 only (auto-detects `PALS_RANKID`, `PMI_RANK`, `SLURM_PROCID`, `OMPI_COMM_WORLD_RANK`).
 - `FUA_RT_SAMPLE_MAPS=0`: Disable one-shot integer map min/max/permutation probing.
+- `FUA_RT_NO_SIGNALS=1`: Disable automatic `SIGINT` (`Ctrl+C`), `SIGTERM`, and `SIGUSR1` signal handlers (by default, `libfua_rt` writes an atomic async-signal-safe JSON profile on `SIGINT`/`SIGTERM` before chaining to the previous handler, and writes a live snapshot without exiting on `SIGUSR1`).
 - `FUA_RT_DISABLE=1`: Instant zero-overhead runtime kill-switch.
 
 ---

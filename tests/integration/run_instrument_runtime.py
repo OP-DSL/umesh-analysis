@@ -17,9 +17,11 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -145,10 +147,12 @@ end module secret_kernels
 
 MAIN_F90 = """\
 program secret_cfd_driver
+  use iso_fortran_env, only: output_unit
   use secret_mesh_data
   use secret_kernels
   implicit none
-  integer :: i, step
+  integer :: i, step, env_len
+  character(len=16) :: env_val
 
   n_nodes = 64
   n_cells = 100
@@ -186,6 +190,18 @@ program secret_cfd_driver
     call work_slice_kernel(n_cells, work_pool(1:n_cells), work_pool(n_cells+1:2*n_cells))
     call perm_reorder_kernel(n_cells, cell_perm, cell_vol, cell_out)
   end do
+
+  env_val = ''
+  env_len = 0
+  call get_environment_variable('FUA_TEST_WAIT_SIGNAL', env_val, env_len)
+  if (env_len > 0 .and. trim(env_val) == '1') then
+    write(output_unit, '(A)') 'FUA_READY'
+    flush(output_unit)
+    do while (.true.)
+      call edge_flux_kernel(n_edges, edge_nodes, node_x, edge_flux)
+      call cell_vol_direct(n_cells, p_vol, cell_out)
+    end do
+  end if
 
   if (cell_out(1) < -1.0d99) then
     call dead_unexercised_kernel(n_cells, cell_out)
@@ -273,6 +289,80 @@ def compile_and_run_staged(
     )
     prof_path = rt_out_dir / "fua_runtime_rank0.json"
     assert_true(prof_path.is_file(), f"runtime profile generated at {prof_path}")
+    return prof_path
+
+
+def test_signal_interruption(exe: Path, rt_sig_dir: Path) -> Path:
+    """Verify SIGUSR1 live snapshot + SIGINT (Ctrl+C) async-signal-safe dump."""
+    rt_sig_dir.mkdir(parents=True, exist_ok=True)
+    prof_path = rt_sig_dir / "fua_runtime_rank0.json"
+    run_env = os.environ.copy()
+    run_env["FUA_RT_OUT"] = str(rt_sig_dir)
+    run_env["FUA_TEST_WAIT_SIGNAL"] = "1"
+
+    proc = subprocess.Popen(
+        [str(exe)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=run_env,
+    )
+    try:
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline().strip()
+        assert_true(ready_line == "FUA_READY", f"signal-test binary reached active loop (line={ready_line!r})")
+
+        # 1. Live non-terminating snapshot via SIGUSR1 while actively looping
+        proc.send_signal(signal.SIGUSR1)
+        deadline = time.monotonic() + 5.0
+        usr1_data = None
+        while time.monotonic() < deadline:
+            if prof_path.is_file():
+                try:
+                    usr1_data = json.loads(prof_path.read_text(encoding="utf-8"))
+                    break
+                except json.JSONDecodeError:
+                    pass
+            time.sleep(0.02)
+        assert_true(usr1_data is not None, "SIGUSR1 wrote valid live JSON snapshot")
+        assert_true(proc.poll() is None, "process kept running after SIGUSR1 snapshot")
+        assert_true(
+            usr1_data["interrupted_by_signal"] == 0 and usr1_data["exercised_loops"] >= 6,
+            f"SIGUSR1 snapshot recorded >=6 exercised loops (got {usr1_data['exercised_loops']})",
+        )
+        usr1_edge_inv = max(
+            (lp["invocations"] for lp in usr1_data["loops"] if "edge_flux_kernel" in lp["enclosing_func"]),
+            default=0,
+        )
+
+        # Let the active loop run a bit more, then interrupt with Ctrl+C (SIGINT)
+        time.sleep(0.08)
+        proc.send_signal(signal.SIGINT)
+        _, stderr_txt = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    assert_true(
+        proc.returncode == -signal.SIGINT,
+        f"binary exited promptly with SIGINT status (-2, got {proc.returncode})\nSTDERR:\n{stderr_txt}",
+    )
+    assert_true(
+        "Caught SIGUSR1" in stderr_txt and "Caught signal 2" in stderr_txt,
+        f"runtime reported both SIGUSR1 snapshot and SIGINT dump\nSTDERR:\n{stderr_txt}",
+    )
+    sig_data = json.loads(prof_path.read_text(encoding="utf-8"))
+    sig_edge_inv = max(
+        (lp["invocations"] for lp in sig_data["loops"] if "edge_flux_kernel" in lp["enclosing_func"]),
+        default=0,
+    )
+    assert_true(
+        sig_data["interrupted_by_signal"] == int(signal.SIGINT)
+        and sig_data["exercised_loops"] >= 6
+        and sig_edge_inv >= usr1_edge_inv,
+        f"SIGINT dump recorded interrupted_by_signal=2, >=6 loops, invocations {usr1_edge_inv} -> {sig_edge_inv}",
+    )
     return prof_path
 
 
@@ -393,6 +483,12 @@ def main() -> int:
         # 3. Compile & run staged copy (default integer kind)
         prof_path = compile_and_run_staged(staged_dir, rt_dir_out, fc, cc, use_preload=True)
 
+        # 3a. Verify SIGUSR1 live snapshot + Ctrl+C (SIGINT) interruption under active loop load!
+        sig_prof_path = test_signal_interruption(
+            staged_dir / "build_std" / "cfd_app",
+            tmp / "rt_out_sigint",
+        )
+
         # 3b. Also verify -fdefault-integer-8 (-i8) cross-ABI compatibility under gfortran!
         if is_gfortran:
             prof_i8 = compile_and_run_staged(
@@ -507,6 +603,42 @@ def main() -> int:
             and "### 10.2 Runtime Array & Pointer Alias Equivalence Groups" in md_text
             and "### 10.5 Empirical Integer Map Probes" in md_text,
             "codebase_map.md rendered full Section 10 runtime profile tables",
+        )
+
+        # 5. Also fuse the Ctrl+C (SIGINT) partial profile into fua-analyze!
+        rep_sig = tmp / "report_sigint"
+        p_ana_sig = subprocess.run(
+            [
+                args.fua_analyze,
+                "--manifest",
+                str(ext_dir / "project.fua.json"),
+                "--runtime-profile",
+                str(sig_prof_path),
+                "--out-dir",
+                str(rep_sig),
+                "--emit-reports",
+                "--exercised-only",
+                "--emit-llm-diagnostics",
+                "--verify-redaction",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert_true(
+            p_ana_sig.returncode == 0 and "audit=PASSED (0 leaks)" in p_ana_sig.stdout,
+            f"fua-analyze fused SIGINT partial profile with 0 leaks\nSTDOUT:\n{p_ana_sig.stdout}\nSTDERR:\n{p_ana_sig.stderr}",
+        )
+        sig_fused = json.loads((rep_sig / "codebase_map.json").read_text(encoding="utf-8"))
+        assert_true(
+            sig_fused["runtime_profile"]["interrupted_by_signal"] == int(signal.SIGINT)
+            and sig_fused["runtime_profile"]["exercised_loops"] >= 6,
+            "codebase_map.json recorded interrupted_by_signal=2 from Ctrl+C run",
+        )
+        sig_md = (rep_sig / "codebase_map.md").read_text(encoding="utf-8")
+        assert_true(
+            "Interrupted by signal 2" in sig_md,
+            "codebase_map.md noted partial snapshot interrupted by signal 2",
         )
 
     print("FUA-INSTRUMENT + RUNTIME FUSION E2E TEST PASSED!")

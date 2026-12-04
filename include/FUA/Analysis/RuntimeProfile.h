@@ -102,6 +102,7 @@ struct RuntimeProfile {
   std::string sourcePath;
   std::string projectName;
   int mpiRank = 0;
+  int interruptedBySignal = 0;
   uint64_t totalProgramWallNs = 0;
   uint64_t totalTrackedLoopWallNs = 0;
   int instrumentedLoops = 0;
@@ -173,6 +174,7 @@ struct RuntimeFusionResult {
   bool loaded = false;
   std::string profilePath;
   int mpiRank = 0;
+  int interruptedBySignal = 0;
   uint64_t totalProgramWallNs = 0;
   uint64_t totalTrackedLoopWallNs = 0;
   size_t matchedLoops = 0;
