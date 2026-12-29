@@ -346,7 +346,11 @@ static void prepare_output_path(void) {
   }
 }
 
-static void fua_rt_init_impl(void) {
+/* Set while this thread initializes. The preload library reports allocations
+ * made by the initialization itself; waiting for g_init_once then deadlocks. */
+static __thread int tl_in_init = 0;
+
+static void fua_rt_init_body(void) {
   const char *dis = getenv("FUA_RT_DISABLE");
   if (dis && strcmp(dis, "1") == 0) {
     g_disabled = 1;
@@ -394,6 +398,12 @@ static void fua_rt_init_impl(void) {
   g_initialized = 1;
   if (g_install_signals)
     fua_install_signal_handlers();
+}
+
+static void fua_rt_init_impl(void) {
+  tl_in_init = 1;
+  fua_rt_init_body();
+  tl_in_init = 0;
 }
 
 static inline void fua_ensure_init(void) {
@@ -460,7 +470,7 @@ static void lookup_alloc_locked(uintptr_t addr, fua_arg_obs_t *obs) {
 }
 
 void fua_rt_track_alloc(uintptr_t ptr, uint64_t bytes) {
-  if (ptr == 0 || bytes < 1024)
+  if (ptr == 0 || bytes < 1024 || tl_in_init)
     return;
   fua_ensure_init();
   if (g_disabled)
