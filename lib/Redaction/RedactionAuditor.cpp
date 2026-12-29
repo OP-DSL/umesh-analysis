@@ -274,6 +274,11 @@ ForbiddenLexicon buildForbiddenLexicon(const WholeProgram &wp) {
   for (const auto &[sym, inv] : wp.funcBySymbol) {
     addForbiddenToken(sym, lex);
     addForbiddenToken(inv->displayName, lex);
+    // Name of the main program (its symbol is always _QQmain) or bind(C) name.
+    if (inv->funcOp)
+      if (auto bn = inv->funcOp->getAttrOfType<mlir::StringAttr>(
+              "fir.bindc_name"))
+        addForbiddenToken(bn.getValue(), lex);
     for (const auto &v : inv->vars) {
       addForbiddenToken(v.uniqName, lex);
       addForbiddenToken(v.shortName, lex);
@@ -295,6 +300,55 @@ ForbiddenLexicon buildForbiddenLexicon(const WholeProgram &wp) {
 
   return lex;
 }
+
+namespace {
+/// `v_0012` for prefix "v_".
+bool isSyntheticId(llvm::StringRef s, llvm::StringRef prefix) {
+  return s.consume_front(prefix) && !s.empty() &&
+         llvm::all_of(s, [](char c) { return llvm::isDigit(c); });
+}
+
+bool isSyntheticSymbol(llvm::StringRef s) {
+  return s.starts_with("_Fortran") || s.starts_with("llvm.") || s == "malloc" ||
+         s == "free" ||
+         llvm::any_of(llvm::ArrayRef<llvm::StringRef>{"fn_", "ext_", "glb_",
+                                                      "str_", "sym_", "meth_"},
+                      [&](llvm::StringRef p) { return isSyntheticId(s, p); });
+}
+
+/// Every symbol and variable name in a reproducer must be one the anonymizer
+/// generated. Unlike the lexicon, this does not need to know the original name.
+void auditReproducerNames(llvm::StringRef line, size_t ln,
+                          llvm::StringRef label, RedactionAuditResult &result) {
+  auto report = [&](llvm::StringRef name) {
+    result.findings.push_back(
+        {label.str(), ln, name.str(), "not_anonymized"});
+  };
+  for (size_t at = line.find('@'); at != llvm::StringRef::npos;
+       at = line.find('@', at + 1)) {
+    llvm::StringRef name = line.drop_front(at + 1);
+    if (name.consume_front("\""))
+      name = name.take_until([](char c) { return c == '"'; });
+    else
+      name = name.take_while([](char c) {
+        return llvm::isAlnum(c) || c == '_' || c == '$' || c == '.' || c == '-';
+      });
+    if (!isSyntheticSymbol(name))
+      report(name);
+  }
+  // Matches `fir.bindc_name` as well.
+  for (llvm::StringRef key : {"bindc_name = \"", "uniq_name = \""}) {
+    for (size_t at = line.find(key); at != llvm::StringRef::npos;
+         at = line.find(key, at + 1)) {
+      llvm::StringRef name = line.drop_front(at + key.size()).take_until([](char c) {
+        return c == '"';
+      });
+      if (!isSyntheticId(name, "v_") && !name.starts_with(".tmp"))
+        report(name);
+    }
+  }
+}
+} // namespace
 
 void auditTextForLeaks(llvm::StringRef content, llvm::StringRef label,
                        const ForbiddenLexicon &lexicon,
@@ -324,6 +378,9 @@ void auditTextForLeaks(llvm::StringRef content, llvm::StringRef label,
         result.findings.push_back({label.str(), ln, pat, "path_leak"});
       }
     }
+
+    if (label.starts_with("reproducers/"))
+      auditReproducerNames(line, ln, label, result);
 
     // Invariant 3: Tokenize line and check every identifier against forbidden lexicon!
     size_t i = 0;

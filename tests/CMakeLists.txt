@@ -177,6 +177,16 @@ if(FUA_FLANG_EXECUTABLE)
       --fixture-dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       --flang-root "${_fua_flang_root}"
   )
+  add_test(
+    NAME e2e_redaction_main
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_redaction_main.py"
+      --fua-extract "${CMAKE_SOURCE_DIR}/tools/fua-extract/fua_extract.py"
+      --fua-analyze "$<TARGET_FILE:fua-analyze>"
+      --fua-opt "$<TARGET_FILE:fua-opt>"
+      --fixture-dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      --flang-root "${_fua_flang_root}"
+  )
   set_tests_properties(e2e_runtime_csr e2e_ownership
     PROPERTIES SKIP_RETURN_CODE 77)
 endif()
