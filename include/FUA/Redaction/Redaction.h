@@ -41,7 +41,7 @@ struct LeakFinding {
   std::string file;
   size_t lineNumber = 0;
   std::string leakedToken;
-  std::string reason; // "forbidden_symbol" | "mangled_prefix" | "path_leak"
+  std::string reason; // "forbidden_symbol" | "mangled_prefix" | "path_leak" | "not_anonymized"
 };
 
 struct RedactionAuditResult {

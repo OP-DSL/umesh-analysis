@@ -34,7 +34,7 @@ namespace {
 
 bool isStandardRuntimeSymbol(llvm::StringRef sym) {
   return sym.starts_with("_Fortran") || sym.starts_with("llvm.") ||
-         sym.starts_with("malloc") || sym.starts_with("free");
+         sym == "malloc" || sym == "free";
 }
 
 bool isStructuralSmallInt(int64_t v) {
@@ -117,6 +117,13 @@ public:
         if (!isStandardRuntimeSymbol(s))
           mapSymbol(s, llvm::StringRef(s).starts_with("_QQclX") ? "str" : "glb");
       }
+      // References held in any other attribute, such as `fir.host_symbol` of an
+      // internal procedure whose host is not part of this module.
+      op->getAttrDictionary().walk([&](mlir::SymbolRefAttr ref) {
+        std::string s = ref.getRootReference().str();
+        if (!isStandardRuntimeSymbol(s))
+          mapSymbol(s, "ext");
+      });
     });
 
     // 3. Collect all RecordTypes and build deep anonymized RecordTypes + field name map.
@@ -270,8 +277,10 @@ public:
             fn.getArgument(i).setLoc(
                 mlir::FileLineColLoc::get(ctx_, "unit_0001", 1, i + 1));
         }
-        // Strip discardable source-name attrs on func
+        // Strip discardable source-name attrs on func. The main program keeps
+        // its name in `fir.bindc_name`, as bind(C) procedures do.
         fn->removeAttr("fir.internal_name");
+        fn->removeAttr("fir.bindc_name");
       }
 
       // Rename hlfir.declare uniq_name
