@@ -204,6 +204,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     rtFusion = fua::fuseRuntimeProfile(wp, model, *profOrErr);
+    fua::applyCsrProfile(model, *profOrErr);
   }
   const fua::RuntimeFusionResult *rtPtr = rtFusion ? &*rtFusion : nullptr;
 
@@ -247,6 +248,25 @@ int main(int argc, char **argv) {
       }
       fua::emitGraphvizDOT(model, os);
       llvm::outs() << "Wrote Graphviz DOT -> " << dotFile << "\n";
+    }
+    {
+      fua::CodebaseAspects aspects = fua::computeAspects(wp, model, rtPtr);
+      for (bool json : {true, false}) {
+        std::string file =
+            (outPath / (json ? "codebase_aspects.json" : "codebase_aspects.md"))
+                .string();
+        llvm::raw_fd_ostream os(file, ec, llvm::sys::fs::OF_Text);
+        if (ec) {
+          llvm::errs() << "error: cannot write " << file << ": " << ec.message()
+                       << "\n";
+          return 1;
+        }
+        if (json)
+          fua::emitAspectsJSON(aspects, os);
+        else
+          fua::emitAspectsMarkdown(aspects, os);
+        llvm::outs() << "Wrote names-free aspects -> " << file << "\n";
+      }
     }
   }
 

@@ -123,6 +123,7 @@ llvm::Expected<RuntimeProfile> loadRuntimeProfile(llvm::StringRef jsonPath) {
       pr.sourceLine = static_cast<int32_t>(jsonI64(*po, "source_line", 0));
       pr.invocations = jsonU64(*po, "invocations");
       pr.wallNs = jsonU64(*po, "wall_ns");
+      pr.selfNs = jsonU64(*po, "self_ns");
       prof.procedures.push_back(std::move(pr));
     }
   }
@@ -147,6 +148,28 @@ llvm::Expected<RuntimeProfile> loadRuntimeProfile(llvm::StringRef jsonPath) {
       lr.minTrip = jsonI64(*lo, "min_trip", 0);
       lr.maxTrip = jsonI64(*lo, "max_trip", 0);
       lr.wallNs = jsonU64(*lo, "wall_ns");
+      lr.selfNs = lo->get("self_ns") ? jsonU64(*lo, "self_ns") : lr.wallNs;
+
+      if (const auto *cp = lo->getObject("csr_probe")) {
+        RuntimeCsrProbe p;
+        p.samples = jsonI64(*cp, "samples", 0);
+        p.rows = jsonI64(*cp, "rows", 0);
+        p.entries = jsonI64(*cp, "entries", 0);
+        p.minRow = jsonI64(*cp, "min_row", 0);
+        p.maxRow = jsonI64(*cp, "max_row", 0);
+        p.diagonal = jsonI64(*cp, "diagonal", 0);
+        p.external = jsonI64(*cp, "external", 0);
+        p.duplicates = jsonI64(*cp, "duplicates", 0);
+        p.unpaired = jsonI64(*cp, "unpaired", 0);
+        if (const auto *vArr = cp->getArray("values"))
+          for (const auto &vv : *vArr)
+            if (const auto *vo = vv.getAsObject())
+              p.values.push_back({jsonI64(*vo, "index", -1),
+                                  jsonI64(*vo, "samples", 0),
+                                  jsonI64(*vo, "sym_diff_e15", 0),
+                                  jsonI64(*vo, "anti_diff_e15", 0)});
+        lr.csr = std::move(p);
+      }
 
       if (const auto *bArr = lo->getArray("bounds")) {
         for (const auto &bv : *bArr) {
@@ -279,6 +302,24 @@ RuntimeFusionResult fuseRuntimeProfile(const WholeProgram &wp,
           ? static_cast<double>(profile.totalTrackedLoopWallNs)
           : 0.0;
 
+  // Runtime loop -> index of the static loop that decides its bucket.
+  std::map<size_t, size_t> decidingLoop;
+  auto severityRank = [](mlir::op2map::LoopClassification c) {
+    using C = mlir::op2map::LoopClassification;
+    switch (c) {
+    case C::non_op2:
+      return 4;
+    case C::underdefined:
+      return 3;
+    case C::op2_near_miss:
+      return 2;
+    case C::op2_conformant:
+      return 1;
+    default:
+      return 0;
+    }
+  };
+
   // 1. Match static model.loops to runtime records
   for (size_t i = 0; i < model.loops.size(); ++i) {
     const auto &lp = model.loops[i];
@@ -296,7 +337,7 @@ RuntimeFusionResult fuseRuntimeProfile(const WholeProgram &wp,
         relPath = wp.units[uIt->second].meta.relPath;
       if (!relPath.empty()) {
         if (auto fIt = rtByFile.find(relPath); fIt != rtByFile.end()) {
-          int bestDist = 3;
+          int bestDist = 1; // exact line; ids cover shifted headers
           for (size_t rIdx : fIt->second) {
             int d = std::abs(static_cast<int>(lp.sourceLine) -
                              profile.loops[rIdx].sourceLine);
@@ -314,7 +355,14 @@ RuntimeFusionResult fuseRuntimeProfile(const WholeProgram &wp,
 
     const auto &rl = profile.loops[*matchIdx];
     res.matchedLoops++;
+    if (rl.exercised) {
+      auto [dIt, isNew] = decidingLoop.emplace(*matchIdx, i);
+      if (!isNew && severityRank(lp.classification) >
+                        severityRank(model.loops[dIt->second].classification))
+        dIt->second = i;
+    }
     RuntimeLoopView view;
+    view.profileIndex = *matchIdx;
     view.exercised = rl.exercised;
     view.invocations = rl.invocations;
     view.totalIters = rl.totalIters;
@@ -324,6 +372,7 @@ RuntimeFusionResult fuseRuntimeProfile(const WholeProgram &wp,
     view.wallTimePct =
         totalLoopNsD > 0.0 ? (100.0 * static_cast<double>(rl.wallNs) / totalLoopNsD)
                            : 0.0;
+    view.selfTimeMs = static_cast<double>(rl.selfNs) / 1.0e6;
     view.bounds = rl.bounds;
     view.callContexts = rl.callContexts;
     view.args = rl.args;
@@ -335,6 +384,41 @@ RuntimeFusionResult fuseRuntimeProfile(const WholeProgram &wp,
       res.unexercisedLoops++;
     }
     res.loopViews[i] = std::move(view);
+  }
+
+  // Time-weighted coverage.
+  {
+    std::map<std::string, RuntimeCoverage::Bucket> buckets;
+    uint64_t attributed = 0;
+    for (const auto &[rtIdx, staticIdx] : decidingLoop) {
+      const auto &lp = model.loops[staticIdx];
+      bool arrayStmt =
+          lp.loopKind == "whole_array" || lp.loopKind == "array_reduction";
+      std::string name =
+          mlir::op2map::stringifyLoopClassification(lp.classification).str();
+      if (arrayStmt)
+        name += " (array statement)";
+      auto &b = buckets[name];
+      b.name = name;
+      b.loops++;
+      b.selfNs += profile.loops[rtIdx].selfNs;
+      attributed += profile.loops[rtIdx].selfNs;
+    }
+    for (auto &[_, b] : buckets)
+      res.coverage.buckets.push_back(b);
+    std::stable_sort(res.coverage.buckets.begin(), res.coverage.buckets.end(),
+                     [](const auto &a, const auto &b) {
+                       return a.selfNs > b.selfNs;
+                     });
+    for (const auto &p : profile.procedures) {
+      res.coverage.outsideLoopsNs += p.selfNs;
+      if (p.invocations > 0)
+        res.exercisedProcs.push_back(p.symName);
+    }
+    attributed += res.coverage.outsideLoopsNs;
+    res.coverage.programNs = profile.totalProgramWallNs;
+    if (profile.totalProgramWallNs > attributed)
+      res.coverage.unattributedNs = profile.totalProgramWallNs - attributed;
   }
 
   // 2. Runtime Array Pointer & Interval Alias Equivalence Classes!

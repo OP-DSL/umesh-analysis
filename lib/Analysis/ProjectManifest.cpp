@@ -9,6 +9,8 @@
 #include "mlir/Parser/Parser.h"
 
 #include <filesystem>
+#include <map>
+#include <set>
 
 namespace fua {
 
@@ -111,10 +113,74 @@ static std::optional<int64_t> extractGlobalIntConstant(fir::GlobalOp g) {
   return std::nullopt;
 }
 
+// `call obj % method(...)` compiles to a dispatch on the type of `obj`. When
+// the declared type and all its extensions bind the method to one procedure,
+// replace it by a direct call, so that the analyses see the callee.
+static void resolveDispatches(WholeProgram &wp) {
+  std::map<std::string, std::map<std::string, std::string>> bindings;
+  std::map<std::string, std::set<std::string>> children;
+  for (LoadedUnit &lu : wp.units) {
+    if (!lu.module)
+      continue;
+    for (auto info : lu.module->getOps<fir::TypeInfoOp>()) {
+      std::string type = info.getSymName().str();
+      if (auto parent = info.getParentType())
+        if (auto rec = llvm::dyn_cast<fir::RecordType>(*parent))
+          children[rec.getName().str()].insert(type);
+      for (mlir::Region &region : info->getRegions())
+        for (mlir::Block &blk : region)
+          for (auto entry : blk.getOps<fir::DTEntryOp>())
+            if (!entry->hasAttr("deferred"))
+              bindings[type][entry.getMethod().str()] =
+                  entry.getProc().getRootReference().str();
+    }
+  }
+  for (LoadedUnit &lu : wp.units) {
+    if (!lu.module)
+      continue;
+    llvm::SmallVector<fir::DispatchOp> dispatches;
+    walkOpsIterative<fir::DispatchOp>(
+        lu.module->getOperation(),
+        [&](fir::DispatchOp d) { dispatches.push_back(d); });
+    for (fir::DispatchOp d : dispatches) {
+      std::string type =
+          inspectFortranType(d.getObject().getType()).derivedTypeName;
+      if (type.empty())
+        continue;
+      std::string method = d.getMethod().str();
+      std::set<std::string> targets, seen;
+      std::vector<std::string> work{type};
+      while (!work.empty()) {
+        std::string t = work.back();
+        work.pop_back();
+        if (!seen.insert(t).second)
+          continue;
+        auto bIt = bindings.find(t);
+        if (bIt != bindings.end())
+          if (auto mIt = bIt->second.find(method); mIt != bIt->second.end())
+            targets.insert(mIt->second);
+        if (auto cIt = children.find(t); cIt != children.end())
+          work.insert(work.end(), cIt->second.begin(), cIt->second.end());
+      }
+      if (targets.size() != 1)
+        continue;
+      mlir::OpBuilder b(d);
+      auto call = fir::CallOp::create(
+          b, d.getLoc(),
+          mlir::SymbolRefAttr::get(b.getContext(), *targets.begin()),
+          llvm::SmallVector<mlir::Type>(d.getResultTypes()),
+          llvm::SmallVector<mlir::Value>(d.getArgs()));
+      d->replaceAllUsesWith(call->getResults());
+      d->erase();
+    }
+  }
+}
+
 static void indexLoadedUnits(WholeProgram &wp) {
   for (const auto &st : wp.manifest.externalStubs) {
     wp.stubModuleCategory[st.moduleName] = st.category;
   }
+  resolveDispatches(wp);
 
   for (size_t uIdx = 0; uIdx < wp.units.size(); ++uIdx) {
     auto &lu = wp.units[uIdx];

@@ -350,6 +350,19 @@ detectPointerBindInFunc(const FunctionInventory &inv) {
   return found;
 }
 
+// An array may be allocated in several places. A placeholder of constant size,
+// `allocate(x(1))` for an unused option, must not hide the real extents.
+static bool betterExtents(const std::vector<ExprPtr> &now,
+                          const std::vector<ExprPtr> &next) {
+  auto isConstant = [](const std::vector<ExprPtr> &dims) {
+    return std::all_of(dims.begin(), dims.end(), [](const ExprPtr &e) {
+      return e && e->kind == ExprKind::ConstInt;
+    });
+  };
+  return !next.empty() &&
+         (now.empty() || (isConstant(now) && !isConstant(next)));
+}
+
 StorageRegistry runStorageIdentityAnalysis(const WholeProgram &wp) {
   StorageRegistry reg;
 
@@ -459,7 +472,7 @@ StorageRegistry runStorageIdentityAnalysis(const WholeProgram &wp) {
       if (sum.dimsParamIdx >= 0 &&
           static_cast<size_t>(sum.dimsParamIdx) < cs.operands.size()) {
         auto dims = extractArrayCtorElements(cs.operands[sum.dimsParamIdx], *inv);
-        if (!dims.empty() && obj.allocatedExtents.empty()) {
+        if (betterExtents(obj.allocatedExtents, dims)) {
           obj.allocatedExtents = dims;
           obj.allocatedRank = static_cast<int>(dims.size());
         }
@@ -517,15 +530,20 @@ StorageRegistry runStorageIdentityAnalysis(const WholeProgram &wp) {
           obj.lifecycleSites.push_back(
               {inv->displayName, cs.sourceLoc, "allocate"});
           auto bIt = pendingBounds.find(boxRef.getAsOpaquePointer());
-          if (bIt != pendingBounds.end() && obj.allocatedExtents.empty()) {
+          if (bIt != pendingBounds.end()) {
             auto &vec = bIt->second;
             std::sort(vec.begin(), vec.end(),
                       [](const auto &a, const auto &b) {
                         return a.first < b.first;
                       });
+            std::vector<ExprPtr> dims;
             for (auto &[_, e] : vec)
-              obj.allocatedExtents.push_back(e);
-            obj.allocatedRank = static_cast<int>(obj.allocatedExtents.size());
+              dims.push_back(e);
+            if (betterExtents(obj.allocatedExtents, dims)) {
+              obj.allocatedExtents = dims;
+              obj.allocatedRank = static_cast<int>(dims.size());
+            }
+            pendingBounds.erase(bIt);
           }
         }
       } else if (cs.runtimeCategory == "move_alloc" && cs.operands.size() >= 2) {

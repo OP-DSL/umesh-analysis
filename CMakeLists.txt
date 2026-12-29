@@ -32,6 +32,8 @@ install(TARGETS fua-analyze fua-opt
 install(PROGRAMS
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-extract/fua-extract"
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-instrument/fua-instrument"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-ownership/fua_ownership.py"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/fua-trace/fua_trace_diff.py"
   DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
 install(FILES

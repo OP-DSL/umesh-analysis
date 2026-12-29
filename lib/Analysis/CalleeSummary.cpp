@@ -1,6 +1,7 @@
 //===- CalleeSummary.cpp - Bottom-up interprocedural callee effect analysis -===//
 
 #include "FUA/Analysis/CalleeSummary.h"
+#include "FUA/Analysis/UpdatePattern.h"
 
 #include <algorithm>
 #include <functional>
@@ -53,10 +54,15 @@ static mlir::op2map::AccessMode combineMode(mlir::op2map::AccessMode a,
 static CalleeEffectHook
 summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
                   const DomainHints &hints,
-                  const std::unordered_map<std::string, CalleeEffectHook> &done) {
+                  const std::map<std::string, CalleeEffectHook> &done) {
   CalleeEffectHook hook;
   hook.known = true;
   hook.hasLoops = !inv.doLoops.empty() || !inv.cfgLoops.empty();
+  for (fir::DoLoopOp dl : inv.doLoops) {
+    auto lb = tryEvalConstInt(fir::DoLoopOp(dl).getLowerBound());
+    auto ub = tryEvalConstInt(fir::DoLoopOp(dl).getUpperBound());
+    hook.hasLargeLoops |= !lb || !ub || *ub - *lb >= 16;
+  }
 
   std::unordered_map<int, mlir::op2map::AccessMode> directParamMode;
   struct IndirectParamPair {
@@ -183,6 +189,8 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
   mlir::func::FuncOp fn = inv.funcOp;
   walkOpsIterative(fn.getOperation(), [&](mlir::Operation *op) {
     if (auto ld = llvm::dyn_cast<fir::LoadOp>(op)) {
+      if (findConsumingUpdate(op))
+        return; // the `x` on the right of `x = x + ...`
       if (auto des = ld.getMemref().getDefiningOp<hlfir::DesignateOp>()) {
         inspectDesignate(des, mlir::op2map::AccessMode::read);
       } else if (const auto *v = inv.lookupVar(ld.getMemref())) {
@@ -191,19 +199,21 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
       }
     } else if (auto st = llvm::dyn_cast<fir::StoreOp>(op)) {
       if (auto des = st.getMemref().getDefiningOp<hlfir::DesignateOp>()) {
-        inspectDesignate(des, mlir::op2map::AccessMode::write);
+        inspectDesignate(des, matchSelfUpdate(st.getMemref(), st.getValue()).mode);
       } else if (const auto *v = inv.lookupVar(st.getMemref())) {
         if (v->dummyArgIdx >= 0)
-          recordDirectParam(v->dummyArgIdx, mlir::op2map::AccessMode::write);
+          recordDirectParam(v->dummyArgIdx,
+                            matchSelfUpdate(st.getMemref(), st.getValue()).mode);
         if (v->isGlobal)
           hook.hasGlobalWrite = true;
       }
     } else if (auto asgn = llvm::dyn_cast<hlfir::AssignOp>(op)) {
       if (auto des = asgn.getLhs().getDefiningOp<hlfir::DesignateOp>()) {
-        inspectDesignate(des, mlir::op2map::AccessMode::write);
+        inspectDesignate(des, matchSelfUpdate(asgn.getLhs(), asgn.getRhs()).mode);
       } else if (const auto *v = inv.lookupVar(asgn.getLhs())) {
         if (v->dummyArgIdx >= 0)
-          recordDirectParam(v->dummyArgIdx, mlir::op2map::AccessMode::write);
+          recordDirectParam(v->dummyArgIdx,
+                            matchSelfUpdate(asgn.getLhs(), asgn.getRhs()).mode);
         if (v->isGlobal)
           hook.hasGlobalWrite = true;
       }
@@ -253,12 +263,20 @@ summarizeFunction(const FunctionInventory &inv, const WholeProgram &wp,
       hook.hasIndirectCall = hook.hasIndirectCall || sub.hasIndirectCall;
       hook.hasGlobalWrite = hook.hasGlobalWrite || sub.hasGlobalWrite;
       hook.hasLoops = hook.hasLoops || sub.hasLoops;
+      hook.hasLargeLoops = hook.hasLargeLoops || sub.hasLargeLoops;
 
       // Forward parameter effects from callee to caller formal params!
       for (const auto &pe : sub.paramEffects) {
         if (pe.paramIdx < 0 ||
             static_cast<size_t>(pe.paramIdx) >= cs.operands.size())
           continue;
+        mlir::Value actual = unwrapHLFIRValue(cs.operands[pe.paramIdx]);
+        if (auto des = actual ? actual.getDefiningOp<hlfir::DesignateOp>()
+                              : hlfir::DesignateOp();
+            des && !des.getComponent().has_value()) {
+          inspectDesignate(des, pe.mode); // an element or section: `elx(3)`
+          continue;
+        }
         const auto *callerArr = inv.lookupVar(cs.operands[pe.paramIdx]);
         if (!callerArr || callerArr->dummyArgIdx < 0)
           continue;

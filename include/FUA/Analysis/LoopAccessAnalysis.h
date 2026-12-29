@@ -62,6 +62,7 @@ struct AnalyzedLoop {
   std::string loopKind; // "do_loop" | "do_unordered" | "cfg_loop" | "whole_array" | "array_reduction"
   std::string sourceLoc;
   unsigned sourceLine = 0;
+  std::string sourceFile; // as given by Flang; differs from the unit for #include
   mlir::Operation *anchorOp = nullptr;
 
   ExprPtr lowerBound;
@@ -75,6 +76,26 @@ struct AnalyzedLoop {
   int64_t constTripCount = -1;
   bool isMeshCandidate = false;
   bool hasInvertedArityOuter = false;
+
+  // Role in its loop nest:
+  //   "primary"         candidate parallel loop, not nested in a container
+  //   "container"       driver loop (time step, RK stage, component, region,
+  //                     multigrid level) around the candidate parallel loops
+  //   "nested_primary"  candidate parallel loop inside a container
+  //   "ambiguous_inner" inner loop of a dense 2-D nest; also covered by its
+  //                     parent record, trip counts decide which one is the mesh
+  std::string nestRole = "primary";
+  std::string parentLoopId;
+
+  // How array subscripts use the loop's own IV (evidence for nestRole).
+  struct NestEvidence {
+    int writesViaIV = 0;         // shared arrays written at an IV-derived entity
+    int writesNotViaIV = 0;      // ... written at entities unrelated to the IV
+    int readsViaIV = 0;
+    int denseInnerWrites = 0;    // a(k_inner, iv) with neither extent small
+    bool innerBoundUsesIV = false;
+    bool callsLargeLoops = false; // some callee contains non-small loops
+  } nest;
 
   std::vector<AnalyzedAccess> accesses;
   std::vector<DiagnosticItem> issues;
@@ -103,6 +124,7 @@ struct CalleeEffectHook {
   bool hasEarlyReturn = false;
   bool hasGlobalWrite = false;
   bool hasLoops = false;
+  bool hasLargeLoops = false; // a loop whose extent is not a small constant
   std::vector<CalleeParamEffect> paramEffects;
 };
 
@@ -111,6 +133,10 @@ using PermutationCheckFn = std::function<bool(llvm::StringRef arrayKey, llvm::St
 
 struct LoopAnalysisOptions {
   CalleeLookupFn calleeLookup;
+  // Body of a callee, to find arrays it reaches other than through its array
+  // arguments: components of derived-type arguments and module arrays.
+  std::function<const FunctionInventory *(llvm::StringRef)> inventoryLookup;
+  int inlineDepth = 0;
   PermutationCheckFn isPermutationMap;
   // Optional override for resolving formal/var canonical keys to global storage IDs.
   std::unordered_map<std::string, std::string> varKeyRemap;

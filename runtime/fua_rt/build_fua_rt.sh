@@ -46,7 +46,10 @@ echo "    FC=${FC}  CC=${CC}"
 
 "${CC}" "${CFLAGS_ARR[@]}" -I"${DIR}" -c "${DIR}/fua_rt.c" -o "${DIR}/fua_rt.o"
 
-OBJS=("${DIR}/fua_rt.o")
+"${CC}" "${CFLAGS_ARR[@]}" -I"${DIR}" -c "${DIR}/fua_rt_own.c" -o "${DIR}/fua_rt_own.o"
+"${CC}" "${CFLAGS_ARR[@]}" -I"${DIR}" -c "${DIR}/fua_rt_trace.c" -o "${DIR}/fua_rt_trace.o"
+
+OBJS=("${DIR}/fua_rt.o" "${DIR}/fua_rt_own.o" "${DIR}/fua_rt_trace.o")
 if [[ -f "${DIR}/fua_rt_table.c" ]]; then
   "${CC}" "${CFLAGS_ARR[@]}" -I"${DIR}" -c "${DIR}/fua_rt_table.c" -o "${DIR}/fua_rt_table.o"
   OBJS+=("${DIR}/fua_rt_table.o")
@@ -91,3 +94,4 @@ echo "Add to your build flags:"
 echo "  Fortran compile flag: -I${DIR}"
 echo "  Link flag:            ${DIR}/libfua_rt.a -lpthread"
 echo "  (optional LD_PRELOAD: also link with -Wl,--export-dynamic)"
+echo "  Ownership rehearsal:  FUA_RT_OWNERSHIP=1 LD_PRELOAD=${DIR}/libfua_rt_preload.so ./app"

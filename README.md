@@ -99,6 +99,12 @@ With `--verify-redaction`, `RedactionAuditor` scans every emitted byte against a
 
 ---
 
+### 4. Assessing a conversion
+
+[docs/CONVERSION.md](docs/CONVERSION.md) describes the run-time profile, the names-free `codebase_aspects.md`, the CSR-to-edge-loop analysis, the data-ownership rehearsal and the loop-by-loop comparison of two builds.
+
+---
+
 ## GitHub Actions Workflows
 
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Builds and tests on `ubuntu-24.04` using prebuilt `apt.llvm.org` LLVM/MLIR/Flang 23 packages (runs all Lit, interprocedural, and real-Flang Fortran E2E smoke tests + shellcheck/Python lint).

@@ -138,6 +138,11 @@ class LoopTarget:
     classification: str
     bound_expr: str
     accesses: List[dict]
+    loop_kind: str = "do_loop"
+    csr: Optional[dict] = None
+    remedies: Set[str] = dataclasses.field(default_factory=set)
+    # Arrays the loop is known to access but whose address is not reported.
+    unhooked: List[str] = dataclasses.field(default_factory=list)
 
 
 def strip_comment_preserve_strings(line: str) -> Tuple[str, bool]:
@@ -179,6 +184,72 @@ def strip_comment_preserve_strings(line: str) -> Tuple[str, bool]:
     if has_amp:
         text = text[:-1].rstrip()
     return text, has_amp
+
+
+MACRO_DO_RE = re.compile(
+    r"^(?:(?P<cname>[A-Za-z_]\w*)\s*:\s*)?do\s+[A-Za-z_]\w*\s*=\s*"
+    r"(?P<macro>[A-Za-z_]\w*\s*(?:\(.*\))?)$",
+    re.IGNORECASE,
+)
+ASSIGN_STMT_RE = re.compile(
+    r"^(?!(?:if|where|forall|do|call|else|elseif|select|case|write|read|print)\b\s*\()"
+    r"[A-Za-z_][\w%\s]*(?:\([^=]*\)[\w%\s]*)*=(?![=>])",
+    re.IGNORECASE,
+)
+MASKED_BLOCK_START_RE = re.compile(r"^(?:\w+\s*:\s*)?(?:where|forall)\s*\(", re.IGNORECASE)
+MASKED_BLOCK_END_RE = re.compile(r"^end\s*(?:where|forall)\b", re.IGNORECASE)
+
+
+def parse_macro_do(code: str) -> Optional[Tuple[Optional[str], str]]:
+    """`do c = CELLS()` -> (construct name, macro text). The range is only known
+    to the preprocessor, so the text is passed on for it to expand."""
+    m = MACRO_DO_RE.match(code.strip())
+    if not m or len(split_top_level(m.group("macro"))) != 1:
+        return None
+    return m.group("cname"), m.group("macro").strip()
+
+
+def balanced_rest(code: str) -> str:
+    """Text after the first balanced parenthesis group of `code`."""
+    depth = 0
+    for i, ch in enumerate(code):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return code[i + 1 :].strip()
+    return ""
+
+
+IF_RETURN_TAIL_RE = re.compile(r"\breturn\s*(?:!.*)?\s*\Z", re.IGNORECASE)
+
+
+def is_if_return(code: str) -> bool:
+    m = re.match(r"^(?:\d+\s+)?(if\s*\(.*)$", code, re.IGNORECASE)
+    return bool(m) and balanced_rest(m.group(1)).lower() == "return"
+
+
+def is_timeable_array_stmt(stmts: Sequence["LogicalStmt"], idx: int, proc_start: int) -> bool:
+    """True for a plain assignment that hooks can bracket: not inside a
+    WHERE/FORALL construct and not governed by a directive."""
+    st = stmts[idx]
+    if st.kind != "stmt" or not ASSIGN_STMT_RE.match(st.code):
+        return False
+    prev = idx - 1
+    while prev >= 0 and stmts[prev].kind in ("blank", "comment"):
+        prev -= 1
+    if prev >= 0 and stmts[prev].kind == "directive":
+        return False
+    depth = 0
+    for s in stmts[:idx]:
+        if s.start_line < proc_start or s.kind != "stmt":
+            continue
+        if MASKED_BLOCK_END_RE.match(s.code):
+            depth -= 1
+        elif MASKED_BLOCK_START_RE.match(s.code) and not balanced_rest(s.code):
+            depth += 1
+    return depth == 0
 
 
 def parse_free_form_statements(lines: Sequence[str]) -> List[LogicalStmt]:
@@ -769,22 +840,14 @@ def wrap_fortran_stmt(stmt: str, indent: str, max_col: int = 116) -> List[str]:
     return out
 
 
-def build_arg_hook_lines(
-    loop_idx: int,
-    slot: int,
-    acc: dict,
-    proc: ProcSpan,
-    mod_vars: ProcSpan,
-    stmts: Sequence[LogicalStmt],
-    indent: str,
-    enable_map_probes: bool,
-) -> List[str]:
-    """Emit guarded Fortran calls to fua_rt_arg / fua_rt_arg_ptr (+ optional map probe)."""
+def access_guards(
+    acc: dict, proc: ProcSpan, mod_vars: ProcSpan, stmts: Sequence[LogicalStmt]
+) -> Optional[Tuple[List[str], bool]]:
+    """Conditions under which `acc["local_expr"]` may be referenced before the
+    loop, outermost first, and whether it is assumed-size. None: not nameable."""
     expr = acc["local_expr"]
     has_comp = "%" in expr
     root_var = expr.split("%", 1)[0].lower()
-    elem_bytes = int(acc.get("elem_bytes", 0) or 0)
-    rank = int(acc.get("rank", 0) or 0)
 
     # Fortran C618 (Intel #6159): a component cannot be an array if the
     # encompassing structure is also an array (e.g. `sendbuf(p)%buf` cannot be
@@ -795,7 +858,7 @@ def build_arg_hook_lines(
             or (root_var not in proc.declared_vars and root_var in mod_vars.array_vars)
             or has_subscripted_struct_access(stmts, proc, root_var)
         ):
-            return []
+            return None
 
     is_alloc = bool(acc.get("is_allocatable"))
     is_ptr = bool(acc.get("is_pointer"))
@@ -805,7 +868,6 @@ def build_arg_hook_lines(
     is_assumed = bool(acc.get("is_assumed_size")) or (
         not has_comp and root_var in proc.assumed_size_vars
     )
-    is_map = bool(acc.get("is_map")) and bool(acc.get("is_integer"))
 
     # Reconcile allocatable vs pointer using in-file declarations so we NEVER
     # emit `allocated()` on a pointer or non-allocatable dummy/local variable.
@@ -843,6 +905,97 @@ def build_arg_hook_lines(
         guards.append(f"allocated({expr})")
     elif is_ptr:
         guards.append(f"associated({expr})")
+    return guards, is_assumed
+
+
+def build_csr_probe_lines(
+    loop_idx: int,
+    csr: dict,
+    lb: str,
+    ub: str,
+    accesses: Sequence[dict],
+    proc: ProcSpan,
+    mod_vars: ProcSpan,
+    stmts: Sequence[LogicalStmt],
+    indent: str,
+) -> List[str]:
+    """Structure and value-symmetry probe for a `row(i) .. row(i+1)-1` loop."""
+    by_expr = {a.get("local_expr", "").lower(): a for a in accesses}
+    row, col = csr.get("row_expr", ""), csr.get("col_expr", "")
+    conds: List[str] = []
+    for expr in (row, col):
+        acc = by_expr.get(expr.lower())
+        if (
+            not expr
+            or acc is None
+            or int(acc.get("rank", 0) or 0) != 1
+            or int(acc.get("elem_bytes", 0) or 0) != 4
+        ):
+            return []
+        guarded = access_guards(acc, proc, mod_vars, stmts)
+        if guarded is None or guarded[1]:
+            return []
+        conds.extend(c for c in guarded[0] if c not in conds)
+    conds.append(f"fua_rt_should_probe_csr({loop_idx}_fua_rt_i4)")
+    out = [indent + "  " * i + f"if ({c}) then\n" for i, c in enumerate(conds)]
+    ind = indent + "  " * len(conds)
+    out.extend(
+        wrap_fortran_stmt(
+            f"call fua_rt_probe_csr({loop_idx}_fua_rt_i4, int({lb}), int({ub}), "
+            f"{row}, lbound({row}, 1), {col}, lbound({col}, 1))",
+            ind,
+        )
+    )
+    for k, ent in enumerate(csr.get("entry_arrays", [])[:8]):
+        expr = ent.get("local_expr", "")
+        acc = by_expr.get(expr.lower()) if expr else None
+        if (
+            acc is None
+            or int(acc.get("rank", 0) or 0) != 1
+            or acc.get("is_integer")
+            or int(acc.get("elem_bytes", 0) or 0) not in (4, 8)
+        ):
+            continue
+        guarded = access_guards(acc, proc, mod_vars, stmts)
+        if guarded is None or guarded[1]:
+            continue
+        extra = [c for c in guarded[0] if c not in conds]
+        for i, c in enumerate(extra):
+            out.append(ind + "  " * i + f"if ({c}) then\n")
+        out.extend(
+            wrap_fortran_stmt(
+                f"call fua_rt_probe_csr_value({loop_idx}_fua_rt_i4, "
+                f"{k}_fua_rt_i4, {expr}, lbound({expr}, 1))",
+                ind + "  " * len(extra),
+            )
+        )
+        for i in range(len(extra) - 1, -1, -1):
+            out.append(ind + "  " * i + "end if\n")
+    for i in range(len(conds) - 1, -1, -1):
+        out.append(indent + "  " * i + "end if\n")
+    return out
+
+
+def build_arg_hook_lines(
+    loop_idx: int,
+    slot: int,
+    acc: dict,
+    proc: ProcSpan,
+    mod_vars: ProcSpan,
+    stmts: Sequence[LogicalStmt],
+    indent: str,
+    enable_map_probes: bool,
+) -> List[str]:
+    """Emit guarded Fortran calls to fua_rt_arg / fua_rt_arg_ptr (+ optional map probe)."""
+    guarded = access_guards(acc, proc, mod_vars, stmts)
+    if guarded is None:
+        return []
+    guards, is_assumed = guarded
+    expr = acc["local_expr"]
+    root_var = expr.split("%", 1)[0].lower()
+    elem_bytes = int(acc.get("elem_bytes", 0) or 0)
+    rank = int(acc.get("rank", 0) or 0)
+    is_map = bool(acc.get("is_map")) and bool(acc.get("is_integer"))
 
     inner_lines: List[str] = []
     cur_ind = indent + "  " * len(guards)
@@ -926,14 +1079,14 @@ def generate_rt_table_c(
                 lines.append(
                     f'  {{{a["slot"]}, "{c_escape(a["local_expr"])}", '
                     f'"{c_escape(a["target_name"])}", "{c_escape(a["target_key"])}", '
-                    f'{1 if a["is_map"] else 0}}},'
+                    f'{1 if a["is_map"] else 0}, {1 if a["writes"] else 0}}},'
                 )
             lines.append("};")
 
     lines.append(f"const int32_t fua_rt_num_loops = {len(instrumented_loops)};")
     lines.append("const fua_rt_loop_meta_t fua_rt_loop_table[] = {")
     if not instrumented_loops:
-        lines.append('  {0, "", "", "", 0, 0, NULL}')
+        lines.append('  {0, "", "", "", 0, 0, NULL, 0, 0}')
     else:
         for lp in instrumented_loops:
             idx = lp["loop_idx"]
@@ -942,7 +1095,8 @@ def generate_rt_table_c(
                 f'  {{{idx}, "{c_escape(lp["loop_id"])}", '
                 f'"{c_escape(lp["enclosing_func"])}", '
                 f'"{c_escape(lp["rel_path"])}", {lp["source_line"]}, '
-                f'{len(lp["args"])}, {args_ptr}}},'
+                f'{len(lp["args"])}, {args_ptr}, {1 if lp["device"] else 0}, '
+                f'{len(lp["unhooked"])}}},'
             )
     lines.append("};")
     lines.append("")
@@ -999,6 +1153,10 @@ def resolve_source_rel_path(
     return None
 
 
+# Loops a converter would move to the device (see ConversionAspects.h).
+DEVICE_REMEDIES = {"none", "automatic", "library_feature", "check_data"}
+
+
 def dedup_accesses_for_loop(accesses: Sequence[dict]) -> List[dict]:
     """Deduplicate instrumentable array accesses in a loop by local_expr."""
     seen: Set[str] = set()
@@ -1046,6 +1204,7 @@ def instrument_file(
     enable_proc_hooks: bool,
     enable_arg_hooks: bool,
     enable_map_probes: bool,
+    all_procs: bool = False,
 ) -> bool:
     """Instrument one free-form Fortran file in place inside the staged copy."""
     try:
@@ -1090,16 +1249,111 @@ def instrument_file(
 
     # Locate each target DO statement in stmts
     stmt_by_line: Dict[int, int] = {}
+    timed_stmts: Set[Tuple[int, str]] = set()
+    replaced: Dict[int, str] = {}
     for idx, st in enumerate(stmts):
         for ln in range(st.start_line, st.end_line + 1):
             stmt_by_line[ln] = idx
 
     file_modified = False
 
+    def arg_hooks(
+        lp: LoopTarget, loop_idx: int, proc: ProcSpan, indent: str
+    ) -> Tuple[List[dict], List[str]]:
+        metas: List[dict] = []
+        lines: List[str] = []
+        if not enable_arg_hooks:
+            return metas, lines
+        written = {
+            a.get(key)
+            for a in lp.accesses
+            for key in ("local_expr", "target_key")
+            if a.get(key) and a.get("mode") != "read"
+        }
+        for acc in dedup_accesses_for_loop(lp.accesses):
+            slot = len(metas)
+            hook = build_arg_hook_lines(
+                loop_idx, slot, acc, proc, mod_vars, stmts, indent, enable_map_probes
+            )
+            if not hook:
+                continue
+            metas.append(
+                {
+                    "slot": slot,
+                    "local_expr": acc["local_expr"],
+                    "target_name": acc.get("target", acc["local_expr"]),
+                    "target_key": acc.get("target_key", ""),
+                    "is_map": bool(acc.get("is_map"))
+                    and bool(acc.get("is_integer")),
+                    "writes": acc["local_expr"] in written
+                    or acc.get("target_key") in written,
+                }
+            )
+            lines.extend(hook)
+        hooked = {(m["target_key"], m["target_name"]) for m in metas}
+        lp.unhooked = sorted(
+            {
+                a.get("target", "")
+                for a in lp.accesses
+                if a.get("kind") in ("dat", "global")
+                and (a.get("rank") or a.get("is_assumed_size"))
+                and a.get("target_key")
+                and (a.get("target_key"), a.get("target")) not in hooked
+            }
+        )
+        return metas, lines
+
     for lp in file_loops:
         # Search exact line first, then ±2 lines for Flang location attribution
         do_idx: Optional[int] = None
         parsed_bounds = None
+        macro_range: Optional[str] = None
+        is_array_stmt = lp.loop_kind in ("whole_array", "array_reduction")
+        if is_array_stmt:
+            sidx = stmt_by_line.get(lp.source_line)
+            proc = enclosing_proc(lp.source_line)
+            if (
+                sidx is None
+                or proc is None
+                or proc.is_pure_or_elem
+                or not is_timeable_array_stmt(stmts, sidx, proc.header_start)
+                or (lp.source_line, "stmt") in timed_stmts
+            ):
+                continue
+            st = stmts[sidx]
+            timed_stmts.add((lp.source_line, "stmt"))
+            loop_idx = len(instrumented_loops_out)
+            insert_before.setdefault(st.start_line, []).extend(
+                wrap_fortran_stmt(
+                    f"call fua_rt_loop_enter({loop_idx}_fua_rt_i4, "
+                    "1_fua_rt_i8, 1_fua_rt_i8, 1_fua_rt_i8)",
+                    st.indent,
+                )
+            )
+            arg_metas, hook_lines = arg_hooks(lp, loop_idx, proc, st.indent)
+            insert_before[st.start_line].extend(hook_lines)
+            insert_after.setdefault(st.end_line, []).extend(
+                wrap_fortran_stmt(
+                    f"call fua_rt_loop_exit({loop_idx}_fua_rt_i4)", st.indent
+                )
+            )
+            instrumented_loops_out.append(
+                {
+                    "loop_idx": loop_idx,
+                    "loop_id": lp.primary_loop_id,
+                    "static_loop_ids": lp.static_loop_ids,
+                    "enclosing_func": lp.enclosing_func,
+                    "rel_path": rel_path,
+                    "source_line": st.start_line,
+                    "has_exit_hook": True,
+                    "args": arg_metas,
+                    "device": lp.remedies <= DEVICE_REMEDIES,
+                    "unhooked": lp.unhooked,
+                }
+            )
+            touched_procs[proc.header_start] = proc
+            file_modified = True
+            continue
         for delta in (0, -1, 1, -2, 2):
             cand_line = lp.source_line + delta
             sidx = stmt_by_line.get(cand_line)
@@ -1112,6 +1366,12 @@ def instrument_file(
             if pb is not None:
                 do_idx = sidx
                 parsed_bounds = pb
+                break
+            mdo = parse_macro_do(st.code)
+            if mdo is not None:
+                do_idx = sidx
+                parsed_bounds = (None, mdo[0], "", "", "")
+                macro_range = mdo[1]
                 break
 
         if do_idx is None or parsed_bounds is None:
@@ -1184,29 +1444,21 @@ def instrument_file(
             f"call fua_rt_loop_enter({loop_idx}_fua_rt_i4, "
             f"fua_rt_i8_v({lb}), fua_rt_i8_v({ub}), fua_rt_i8_v({step}))"
         )
+        if macro_range is not None:
+            enter_stmt = (
+                f"call fua_rt_loop_enter_range({loop_idx}_fua_rt_i4, {macro_range})"
+            )
         enter_lines.extend(wrap_fortran_stmt(enter_stmt, indent))
 
-        arg_metas: List[dict] = []
-        if enable_arg_hooks:
-            deduped = dedup_accesses_for_loop(lp.accesses)
-            for acc in deduped:
-                slot = len(arg_metas)
-                hook_lines = build_arg_hook_lines(
-                    loop_idx, slot, acc, proc, mod_vars, stmts, indent, enable_map_probes
+        arg_metas, hook_lines = arg_hooks(lp, loop_idx, proc, indent)
+        enter_lines.extend(hook_lines)
+
+        if enable_map_probes and lp.csr and macro_range is None:
+            enter_lines.extend(
+                build_csr_probe_lines(
+                    loop_idx, lp.csr, lb, ub, lp.accesses, proc, mod_vars, stmts, indent
                 )
-                if not hook_lines:
-                    continue
-                arg_metas.append(
-                    {
-                        "slot": slot,
-                        "local_expr": acc["local_expr"],
-                        "target_name": acc.get("target", acc["local_expr"]),
-                        "target_key": acc.get("target_key", ""),
-                        "is_map": bool(acc.get("is_map"))
-                        and bool(acc.get("is_integer")),
-                    }
-                )
-                enter_lines.extend(hook_lines)
+            )
 
         insert_before.setdefault(entry_line, []).extend(enter_lines)
 
@@ -1245,10 +1497,23 @@ def instrument_file(
                 "source_line": do_stmt.start_line,
                 "has_exit_hook": has_exit,
                 "args": arg_metas,
+                "device": lp.remedies <= DEVICE_REMEDIES,
+                "unhooked": lp.unhooked,
             }
         )
         touched_procs[proc.header_start] = proc
         file_modified = True
+
+    if all_procs and enable_proc_hooks:
+        for p in procs:
+            if (
+                not p.is_pure_or_elem
+                and p.first_exec_stmt_idx is not None
+                and p.name.lower() in proc_meta_by_name
+                and p.header_start not in touched_procs
+            ):
+                touched_procs[p.header_start] = p
+                file_modified = True
 
     if not file_modified:
         return False
@@ -1257,9 +1522,11 @@ def instrument_file(
     # into each touched procedure.
     use_lines_template = (
         "use fua_rt_mod, only: fua_rt_i4, fua_rt_i8, fua_rt_ptr, fua_rt_i8_v, &\n"
-        "  fua_rt_loop_enter, fua_rt_loop_exit, fua_rt_arg, fua_rt_arg_ptr, &\n"
+        "  fua_rt_loop_enter, fua_rt_loop_enter_range, fua_rt_loop_exit, &\n"
+        "  fua_rt_arg, fua_rt_arg_ptr, &\n"
         "  fua_rt_proc_enter, fua_rt_proc_exit, &\n"
-        "  fua_rt_should_probe_map, fua_rt_probe_map\n"
+        "  fua_rt_should_probe_map, fua_rt_probe_map, &\n"
+        "  fua_rt_should_probe_csr, fua_rt_probe_csr, fua_rt_probe_csr_value\n"
     )
 
     for proc in touched_procs.values():
@@ -1319,7 +1586,7 @@ def instrument_file(
                     )
                 )
                 for sj in stmts:
-                    if sj.start_line <= first_exec.start_line:
+                    if sj.start_line < first_exec.start_line:
                         continue
                     if sj.start_line >= proc_end_ln:
                         break
@@ -1330,14 +1597,31 @@ def instrument_file(
                                 sj.indent,
                             )
                         )
+                    elif sj.kind == "stmt" and is_if_return(sj.code):
+                        # `if (cond) return` -> block form, so that the exit
+                        # hook runs without evaluating `cond` twice.
+                        last = orig_lines[sj.end_line - 1]
+                        opened = IF_RETURN_TAIL_RE.sub("then\n", last)
+                        if opened == last:
+                            continue
+                        replaced[sj.end_line] = opened
+                        insert_after[sj.end_line] = (
+                            wrap_fortran_stmt(
+                                f"  call fua_rt_proc_exit({pidx}_fua_rt_i4)",
+                                sj.indent,
+                            )
+                            + [f"{sj.indent}  return\n", f"{sj.indent}end if\n"]
+                            + insert_after.get(sj.end_line, [])
+                        )
 
-    # Reconstruct file preserving all original lines untouched
+    # Reconstruct the file; original lines stay as they are, except for
+    # `if (cond) return`, which becomes a block
     new_lines: List[str] = []
     for idx, orig in enumerate(orig_lines):
         ln = idx + 1
         if ln in insert_before:
             new_lines.extend(insert_before[ln])
-        new_lines.append(orig)
+        new_lines.append(replaced.get(ln, orig))
         if ln in insert_after:
             new_lines.extend(insert_after[ln])
 
@@ -1481,6 +1765,12 @@ def main() -> int:
         help="Also instrument loops classified as non_mesh (default: skip tiny/utility loops)",
     )
     ap.add_argument(
+        "--all-procs",
+        action="store_true",
+        help="Also hook procedures without mesh loops, so that FUA_RT_OWNERSHIP "
+        "sees every host region (slower)",
+    )
+    ap.add_argument(
         "--no-proc-hooks",
         action="store_true",
         help="Disable procedure enter/exit hooks (omits call-context tracking)",
@@ -1489,6 +1779,11 @@ def main() -> int:
         "--no-arg-hooks",
         action="store_true",
         help="Disable array pointer/shape hooks (tracks loop counts/bounds/time only)",
+    )
+    ap.add_argument(
+        "--no-array-stmts",
+        action="store_true",
+        help="Do not time whole-array assignments and array reductions",
     )
     ap.add_argument(
         "--no-map-probes",
@@ -1585,12 +1880,20 @@ def main() -> int:
             basename_map.setdefault(fn, []).append(rel)
 
     # 2. Group & deduplicate target DO loops from codebase_map.json
-    loops_by_site: Dict[Tuple[str, int], LoopTarget] = {}
+    loops_by_site: Dict[Tuple[str, int, bool], LoopTarget] = {}
     skipped: List[dict] = []
 
+    csr_by_site = {
+        (c.get("source_rel_path", ""), int(c.get("source_line", 0))): c
+        for c in cmap.get("csr_loops", [])
+        if c.get("row_form") == "offsets"
+    }
     for lp in cmap.get("loops", []):
         lkind = lp.get("loop_kind", "")
-        if lkind not in ("do_loop", "do_unordered"):
+        array_stmt = lkind in ("whole_array", "array_reduction")
+        if lkind not in ("do_loop", "do_unordered") and not (
+            array_stmt and not args.no_array_stmts
+        ):
             continue
         cls = lp.get("classification", "")
         if cls == "non_mesh" and not args.include_non_mesh:
@@ -1636,7 +1939,7 @@ def main() -> int:
         ):
             continue
 
-        site = (rel_path, sline)
+        site = (rel_path, sline, array_stmt)
         lid = lp.get("loop_id", "")
         if site not in loops_by_site:
             loops_by_site[site] = LoopTarget(
@@ -1650,15 +1953,19 @@ def main() -> int:
                 classification=cls,
                 bound_expr=lp.get("bound_expr", ""),
                 accesses=list(lp.get("accesses", [])),
+                loop_kind=lkind,
+                csr=csr_by_site.get((rel_path, sline)),
+                remedies={lp.get("remedy", "")},
             )
         else:
             existing = loops_by_site[site]
             if lid not in existing.static_loop_ids:
                 existing.static_loop_ids.append(lid)
             existing.accesses.extend(lp.get("accesses", []))
+            existing.remedies.add(lp.get("remedy", ""))
 
     loops_by_file: Dict[str, List[LoopTarget]] = {}
-    for (rel_path, _sline), target in sorted(loops_by_site.items()):
+    for (rel_path, _sline, _arr), target in sorted(loops_by_site.items()):
         loops_by_file.setdefault(rel_path, []).append(target)
 
     # Index procedure metadata per file
@@ -1676,8 +1983,13 @@ def main() -> int:
     modified_files: List[str] = []
     next_proc_idx = [0]
 
-    for rel_path in sorted(loops_by_file.keys()):
+    files = set(loops_by_file)
+    if args.all_procs:
+        files |= {p for p in procs_by_file if Path(p).suffix in FREE_FORM_EXTS}
+    for rel_path in sorted(files):
         fpath = out_root / rel_path
+        if not fpath.is_file():
+            continue
         # Ensure writable in case original source files were read-only
         try:
             mode = fpath.stat().st_mode
@@ -1688,7 +2000,7 @@ def main() -> int:
         changed = instrument_file(
             file_path=fpath,
             rel_path=rel_path,
-            file_loops=loops_by_file[rel_path],
+            file_loops=loops_by_file.get(rel_path, []),
             proc_meta_by_name=procs_by_file.get(rel_path, {}),
             next_proc_idx=next_proc_idx,
             instrumented_loops_out=instrumented_loops,
@@ -1697,6 +2009,7 @@ def main() -> int:
             enable_proc_hooks=not args.no_proc_hooks,
             enable_arg_hooks=not args.no_arg_hooks,
             enable_map_probes=not args.no_map_probes,
+            all_procs=args.all_procs,
         )
         if changed:
             modified_files.append(rel_path)

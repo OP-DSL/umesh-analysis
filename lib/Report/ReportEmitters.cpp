@@ -2,10 +2,13 @@
 
 #include "FUA/Report/ReportEmitters.h"
 
+#include "FUA/Analysis/ConversionAspects.h"
+
 #include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <sstream>
@@ -38,6 +41,23 @@ std::string mdEscape(llvm::StringRef s) {
       out.push_back(c);
   }
   return out;
+}
+
+// Path of `file` relative to the project's source root, or `fallback` when it
+// is outside the root or unknown. Differs from the unit for #include'd bodies.
+std::string sourceRelPath(const WholeProgram &wp, const std::string &file,
+                          const std::string &fallback) {
+  if (file.empty() || wp.manifest.sourceRoot.empty())
+    return fallback;
+  namespace fs = std::filesystem;
+  fs::path root = fs::path(wp.manifest.sourceRoot).lexically_normal();
+  fs::path p(file);
+  if (p.is_relative())
+    p = root / fs::path(fallback).parent_path() / p;
+  std::string rel = p.lexically_normal().lexically_relative(root).string();
+  return rel.empty() || rel == "." || llvm::StringRef(rel).starts_with("..")
+             ? fallback
+             : rel;
 }
 
 } // namespace
@@ -210,21 +230,32 @@ void emitJSONReport(const WholeProgram &wp,
         std::string iterSet =
             i < model.loopIterationSetSym.size() ? model.loopIterationSetSym[i]
                                                  : "";
-        std::string sourceRelPath;
+        std::string unitRelPath;
         if (auto uIt = wp.funcToUnitIdx.find(lp.enclosingFuncSym);
             uIt != wp.funcToUnitIdx.end() && uIt->second < wp.units.size())
-          sourceRelPath = wp.units[uIt->second].meta.relPath;
+          unitRelPath = wp.units[uIt->second].meta.relPath;
         J.object([&] {
           J.attribute("loop_id", lp.loopId);
           J.attribute("enclosing_func", lp.enclosingFuncDisplay);
           J.attribute("enclosing_func_sym", lp.enclosingFuncSym);
           J.attribute("call_context", lp.callContext);
           J.attribute("loop_kind", lp.loopKind);
+          J.attribute("nest_role", lp.nestRole);
+          if (!lp.parentLoopId.empty())
+            J.attribute("parent_loop_id", lp.parentLoopId);
           J.attribute("classification", clsStr(lp.classification));
+          J.attribute("remedy",
+                      remedyName(remedyForLoop(
+                          lp, rtFusion && rtFusion->loaded &&
+                                      i < rtFusion->loopViews.size() &&
+                                      rtFusion->loopViews[i]
+                                  ? &*rtFusion->loopViews[i]
+                                  : nullptr)));
           J.attribute("iteration_set", iterSet);
           J.attribute("bound_expr", lp.boundExprStr);
           J.attribute("source_loc", lp.sourceLoc);
-          J.attribute("source_rel_path", sourceRelPath);
+          J.attribute("source_rel_path",
+                      sourceRelPath(wp, lp.sourceFile, unitRelPath));
           J.attribute("source_line", static_cast<int64_t>(lp.sourceLine));
           J.attributeArray("accesses", [&] {
             for (const auto &a : lp.accesses) {
@@ -282,6 +313,7 @@ void emitJSONReport(const WholeProgram &wp,
               J.attribute("max_trip", rv.maxTrip);
               J.attribute("wall_time_ms", rv.wallTimeMs);
               J.attribute("wall_time_pct", rv.wallTimePct);
+              J.attribute("self_time_ms", rv.selfTimeMs);
               J.attributeArray("observed_bounds", [&] {
                 for (const auto &b : rv.bounds) {
                   J.object([&] {
@@ -325,12 +357,76 @@ void emitJSONReport(const WholeProgram &wp,
         if (auto uIt = wp.funcToUnitIdx.find(sym);
             uIt != wp.funcToUnitIdx.end() && uIt->second < wp.units.size())
           relPath = wp.units[uIt->second].meta.relPath;
+        relPath = sourceRelPath(wp, inv->sourceFile, relPath);
         J.object([&] {
           J.attribute("sym_name", inv->symName);
           J.attribute("display_name", inv->displayName);
           J.attribute("rel_path", relPath);
           J.attribute("source_loc", inv->sourceLoc);
           J.attribute("source_line", static_cast<int64_t>(inv->sourceLine));
+        });
+      }
+    });
+
+    J.attributeArray("csr_loops", [&] {
+      for (const auto &c : model.csrLoops) {
+        std::string unitRel;
+        if (auto it = wp.funcToUnitIdx.find(c.funcSym);
+            it != wp.funcToUnitIdx.end())
+          unitRel = wp.units[it->second].meta.relPath;
+        J.object([&] {
+          J.attribute("enclosing_func", c.funcDisplay);
+          J.attribute("source_rel_path",
+                      sourceRelPath(wp, c.sourceFile, unitRel));
+          J.attribute("source_line", static_cast<int64_t>(c.outerLine));
+          J.attribute("inner_line", static_cast<int64_t>(c.innerLine));
+          J.attribute("row_form", c.rowForm);
+          J.attribute("row_expr", c.rowExpr);
+          J.attribute("col_expr", c.colExpr);
+          J.attribute("entries", c.entries);
+          J.attribute("kind", c.kind);
+          if (!c.whyOther.empty())
+            J.attribute("why_other", c.whyOther);
+          J.attribute("verdict", c.verdict);
+          J.attribute("order_guard", c.orderGuard);
+          J.attribute("self_guard", c.selfGuard);
+          J.attribute("needs_row_temp", c.needsRowTemp);
+          J.attribute("evaluated", c.evaluated);
+          if (!c.whyNotEvaluated.empty())
+            J.attribute("why_not_evaluated", c.whyNotEvaluated);
+          if (c.evaluated) {
+            J.attribute("pair_symmetry", c.pairSymmetry);
+            J.attribute("flops_per_entry", c.flopsPerEntry);
+            J.attribute("flops_per_pair_general", c.flopsPerPairGeneral);
+            J.attribute("flops_per_pair_if_values", c.flopsPerPairAssumed);
+          }
+          J.attributeArray("entry_arrays", [&] {
+            for (const auto &e : c.entryArrays)
+              J.object([&] {
+                J.attribute("name", e.name);
+                J.attribute("local_expr", e.localExpr);
+                J.attribute("elem_bytes", e.elemBytes);
+                J.attribute("assumed", e.assumed);
+                if (!e.observed.empty())
+                  J.attribute("observed", e.observed);
+              });
+          });
+          if (c.exercised) {
+            J.attribute("invocations", static_cast<int64_t>(c.invocations));
+            J.attribute("self_time_ms", c.selfMs);
+          }
+          if (c.probe)
+            J.attributeObject("probe", [&] {
+              J.attribute("samples", c.probe->samples);
+              J.attribute("rows", c.probe->rows);
+              J.attribute("entries", c.probe->entries);
+              J.attribute("min_row", c.probe->minRow);
+              J.attribute("max_row", c.probe->maxRow);
+              J.attribute("diagonal", c.probe->diagonal);
+              J.attribute("external", c.probe->external);
+              J.attribute("duplicates", c.probe->duplicates);
+              J.attribute("unpaired", c.probe->unpaired);
+            });
         });
       }
     });
@@ -395,6 +491,23 @@ void emitJSONReport(const WholeProgram &wp,
               });
             });
           }
+        });
+
+        J.attributeObject("time_coverage", [&] {
+          const auto &cov = rtFusion->coverage;
+          J.attribute("program_ms", static_cast<double>(cov.programNs) / 1e6);
+          J.attribute("outside_loops_ms",
+                      static_cast<double>(cov.outsideLoopsNs) / 1e6);
+          J.attribute("unattributed_ms",
+                      static_cast<double>(cov.unattributedNs) / 1e6);
+          J.attributeArray("buckets", [&] {
+            for (const auto &b : cov.buckets)
+              J.object([&] {
+                J.attribute("class", b.name);
+                J.attribute("self_ms", static_cast<double>(b.selfNs) / 1e6);
+                J.attribute("loops", static_cast<int64_t>(b.loops));
+              });
+          });
         });
 
         J.attributeArray("multi_instance_arrays", [&] {
@@ -688,15 +801,24 @@ void emitMarkdownReport(const WholeProgram &wp,
         hotIdxs.push_back(i);
     }
     std::sort(hotIdxs.begin(), hotIdxs.end(), [&](size_t a, size_t b) {
-      return rtFusion->loopViews[a]->wallTimeMs >
-             rtFusion->loopViews[b]->wallTimeMs;
+      return rtFusion->loopViews[a]->selfTimeMs >
+             rtFusion->loopViews[b]->selfTimeMs;
     });
+    // One row per source loop, whatever the number of call contexts.
+    {
+      std::set<size_t> seenSource;
+      std::vector<size_t> unique;
+      for (size_t i : hotIdxs)
+        if (seenSource.insert(rtFusion->loopViews[i]->profileIndex).second)
+          unique.push_back(i);
+      hotIdxs = std::move(unique);
+    }
 
-    os << "\n### 10.1 Hot Exercised Loops (Ranked by Wall Time)\n\n";
+    os << "\n### 10.1 Hot Exercised Loops (Ranked by Exclusive Time)\n\n";
     if (hotIdxs.empty()) {
       os << "_No instrumented loops were executed in this run._\n";
     } else {
-      os << "| Procedure | Location | Class | Calls | Trip Range | Wall (ms) | Share % |\n";
+      os << "| Procedure | Location | Class | Calls | Trip Range | Self (ms) | % of program |\n";
       os << "|---|---|---|---:|---:|---:|---:|\n";
       size_t limit = std::min<size_t>(50, hotIdxs.size());
       for (size_t k = 0; k < limit; ++k) {
@@ -710,9 +832,38 @@ void emitMarkdownReport(const WholeProgram &wp,
         os << "| `" << mdEscape(lp.enclosingFuncDisplay) << "` | `"
            << mdEscape(lp.sourceLoc) << "` | `" << clsStr(lp.classification)
            << "` | " << rv.invocations << " | " << tripStr << " | "
-           << llvm::format("%.3f", rv.wallTimeMs) << " | "
-           << llvm::format("%.1f%%", rv.wallTimePct) << " |\n";
+           << llvm::format("%.3f", rv.selfTimeMs) << " | "
+           << llvm::format("%.1f%%",
+                           rtFusion->totalProgramWallNs
+                               ? 1.0e8 * rv.selfTimeMs /
+                                     static_cast<double>(
+                                         rtFusion->totalProgramWallNs)
+                               : 0.0)
+           << " |\n";
       }
+    }
+
+    // Time-weighted coverage
+    {
+      const auto &cov = rtFusion->coverage;
+      auto pct = [&](uint64_t ns) {
+        return cov.programNs ? 100.0 * static_cast<double>(ns) /
+                                   static_cast<double>(cov.programNs)
+                             : 0.0;
+      };
+      os << "\n### 10.1b Where the Time Goes (exclusive time)\n\n";
+      os << "| Class | Source loops | Time (ms) | % of program |\n"
+            "|---|---:|---:|---:|\n";
+      auto row = [&](llvm::StringRef name, const std::string &loops,
+                     uint64_t ns) {
+        os << "| " << name << " | " << loops << " | "
+           << llvm::format("%.1f", static_cast<double>(ns) / 1e6) << " | "
+           << llvm::format("%.1f", pct(ns)) << " |\n";
+      };
+      for (const auto &b : cov.buckets)
+        row(b.name, std::to_string(b.loops), b.selfNs);
+      row("outside loops, in instrumented procedures", "-", cov.outsideLoopsNs);
+      row("not instrumented", "-", cov.unattributedNs);
     }
 
     // Runtime array pointer/interval alias groups

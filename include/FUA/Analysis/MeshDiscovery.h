@@ -3,6 +3,7 @@
 #ifndef FUA_ANALYSIS_MESHDISCOVERY_H
 #define FUA_ANALYSIS_MESHDISCOVERY_H
 
+#include "FUA/Analysis/CsrAnalysis.h"
 #include "FUA/Analysis/DomainHints.h"
 #include "FUA/Analysis/InterproceduralBinding.h"
 #include "FUA/Dialect/OP2Map/OP2MapDialect.h"
@@ -78,6 +79,7 @@ struct MeshModel {
   std::vector<DiscoveredDat> dats;
   std::vector<AnalyzedLoop> loops;
   std::vector<OffLoopAccess> offLoopAccesses;
+  std::vector<CsrLoopInfo> csrLoops;
 
   // Lookup maps
   std::unordered_map<std::string, size_t> setBySym;

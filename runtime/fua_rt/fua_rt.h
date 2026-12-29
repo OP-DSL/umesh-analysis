@@ -22,6 +22,7 @@ typedef struct {
   const char *target_name;
   const char *target_key;
   int32_t is_map;
+  int32_t writes; /* the loop may write it */
 } fua_rt_arg_meta_t;
 
 typedef struct {
@@ -32,6 +33,8 @@ typedef struct {
   int32_t source_line;
   int32_t num_args;
   const fua_rt_arg_meta_t *args;
+  int32_t device;   /* would run on the device after conversion */
+  int32_t unhooked; /* arrays it is known to access without reporting them */
 } fua_rt_loop_meta_t;
 
 typedef struct {
@@ -68,6 +71,10 @@ void fua_rt_probe_map_end(int32_t loop_idx, int32_t slot);
 /* Optional heap allocation tracker hooks (invoked by libfua_rt_preload.so). */
 void fua_rt_track_alloc(uintptr_t ptr, uint64_t bytes);
 void fua_rt_track_free(uintptr_t ptr);
+
+/* Ownership rehearsal: declare that a buffer is about to be read or written by
+ * something that would fail on protected pages instead of trapping. */
+void fua_rt_own_touch(const void *buf, uint64_t bytes, int32_t write);
 
 /* Force immediate dump (also invoked automatically at process exit). */
 void fua_rt_dump_now(void);

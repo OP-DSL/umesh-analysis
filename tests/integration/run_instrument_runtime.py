@@ -337,7 +337,7 @@ def compile_and_run_staged(
     null_probe_o = rt_dir / "_fua_null_check.o"
     null_probe_c.write_text(
         '#include "fua_rt.h"\n'
-        'const fua_rt_loop_meta_t fua_null_probe = {0, "", "", "", 1, 0, NULL};\n',
+        'const fua_rt_loop_meta_t fua_null_probe = {0, "", "", "", 1, 0, NULL, 0, 0};\n',
         encoding="utf-8",
     )
     p_null = subprocess.run(
