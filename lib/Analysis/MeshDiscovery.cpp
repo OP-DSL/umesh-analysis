@@ -949,6 +949,8 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
   // NOTE: `E_DYNAMIC_SET_ITERATION` is informative (does NOT downgrade op2_conformant unless user requests).
   for (size_t i = 0; i < model.loops.size(); ++i) {
     auto &lp = model.loops[i];
+    if (lp.nestRole == "container")
+      continue; // drives other loops; not itself a loop over a set
     if (hints.isNonMeshModuleHint(lp.enclosingFuncDisplay)) {
       lp.classification = mlir::op2map::LoopClassification::non_mesh;
       continue;
@@ -968,6 +970,58 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
       if (touchesDat)
         lp.classification = mlir::op2map::LoopClassification::op2_conformant;
     }
+  }
+
+  // `do region; do s = first(region), last(region)` has the same bounds shape
+  // as a CSR row loop, but there the outer loop is only a driver.
+  std::unordered_set<const mlir::Operation *> drivers;
+  for (const AnalyzedLoop &lp : model.loops)
+    if (lp.nestRole == "container")
+      drivers.insert(lp.anchorOp);
+  for (const LoadedUnit &unit : wp.units)
+    for (const FunctionInventory &inv : unit.functions)
+      for (CsrLoopInfo &info : analyzeCsrLoops(inv))
+        // row(i) .. row(i+1)-1 is kept even then: trip counts will tell.
+        if (!drivers.count(info.outerOp) || info.rowForm == "offsets")
+          model.csrLoops.push_back(std::move(info));
+
+  // Two diagnostics the CSR structure explains: `row(i+1)` is not a stencil,
+  // and a(j) is written by the one row that owns entry j.
+  std::unordered_map<const mlir::Operation *, std::vector<const CsrLoopInfo *>>
+      csrByOuter;
+  for (const CsrLoopInfo &c : model.csrLoops)
+    csrByOuter[c.outerOp].push_back(&c);
+  for (AnalyzedLoop &lp : model.loops) {
+    auto it = csrByOuter.find(lp.anchorOp);
+    if (!lp.anchorOp || it == csrByOuter.end())
+      continue;
+    auto names = [](const DiagnosticItem &iss, llvm::StringRef array) {
+      llvm::StringRef rest(iss.detail);
+      size_t open = rest.find('\'');
+      if (open == llvm::StringRef::npos)
+        return false;
+      rest = rest.drop_front(open + 1);
+      rest = rest.take_front(rest.find('\''));
+      size_t comp = rest.rfind('%');
+      return array == (comp == llvm::StringRef::npos ? rest
+                                                     : rest.drop_front(comp + 1));
+    };
+    size_t before = lp.issues.size();
+    llvm::erase_if(lp.issues, [&](const DiagnosticItem &iss) {
+      for (const CsrLoopInfo *c : it->second) {
+        if (iss.code == diag::E_STENCIL_SHIFTED_INDEX &&
+            c->rowForm == "offsets" && names(iss, c->rowName))
+          return true;
+        if (iss.code == diag::E_LOOP_CARRIED_DEP && c->rowForm != "counts" &&
+            llvm::any_of(c->writtenEntryArrays, [&](const std::string &a) {
+              return names(iss, a);
+            }))
+          return true;
+      }
+      return false;
+    });
+    if (lp.issues.size() != before && lp.nestRole != "container")
+      lp.classification = classifyAnalyzedLoop(lp);
   }
 
   return model;

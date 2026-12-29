@@ -26,6 +26,7 @@ module fua_rt_mod
 
   public :: fua_rt_i8_v
   public :: fua_rt_loop_enter
+  public :: fua_rt_loop_enter_range
   public :: fua_rt_loop_exit
   public :: fua_rt_arg
   public :: fua_rt_arg_ptr
@@ -33,7 +34,17 @@ module fua_rt_mod
   public :: fua_rt_proc_exit
   public :: fua_rt_should_probe_map
   public :: fua_rt_probe_map
+  public :: fua_rt_should_probe_csr
+  public :: fua_rt_probe_csr
+  public :: fua_rt_probe_csr_value
   public :: fua_rt_dump_now
+
+  ! For `do c = MACRO(...)`, where the macro expands to `lb, ub` or
+  ! `lb, ub, step`: the whole list is passed as the trailing arguments.
+  interface fua_rt_loop_enter_range
+    module procedure fua_rt_loop_enter_range_i4
+    module procedure fua_rt_loop_enter_range_i8
+  end interface fua_rt_loop_enter_range
 
   interface
     subroutine fua_rt_loop_enter(loop_idx, lb, ub, step) &
@@ -76,6 +87,29 @@ module fua_rt_mod
       integer(c_int32_t), value :: loop_idx, slot
       integer(c_int32_t) :: res
     end function fua_rt_should_probe_map
+
+    function fua_rt_should_probe_csr_c(loop_idx) result(res) &
+        bind(C, name="fua_rt_should_probe_csr")
+      import :: c_int32_t
+      integer(c_int32_t), value :: loop_idx
+      integer(c_int32_t) :: res
+    end function fua_rt_should_probe_csr_c
+
+    subroutine fua_rt_probe_csr_c(loop_idx, lb, ub, row, col, col_base, ncol) &
+        bind(C, name="fua_rt_probe_csr_c")
+      import :: c_int32_t, c_int64_t
+      integer(c_int32_t), value :: loop_idx
+      integer(c_int64_t), value :: lb, ub, col_base, ncol
+      integer(c_int32_t), intent(in) :: row(*), col(*)
+    end subroutine fua_rt_probe_csr_c
+
+    subroutine fua_rt_probe_csr_value_c(loop_idx, k, val, val_base, nval) &
+        bind(C, name="fua_rt_probe_csr_value_c")
+      import :: c_int32_t, c_int64_t, c_double
+      integer(c_int32_t), value :: loop_idx, k
+      integer(c_int64_t), value :: val_base, nval
+      real(c_double), intent(in) :: val(*)
+    end subroutine fua_rt_probe_csr_value_c
 
     subroutine fua_rt_probe_map_begin_c(loop_idx, slot, rk, total_elems) &
         bind(C, name="fua_rt_probe_map_begin")
@@ -162,6 +196,11 @@ module fua_rt_mod
     module procedure fua_rt_arg_ptr_l8_2d
   end interface fua_rt_arg_ptr
 
+  interface fua_rt_probe_csr_value
+    module procedure fua_rt_probe_csr_value_r4
+    module procedure fua_rt_probe_csr_value_r8
+  end interface fua_rt_probe_csr_value
+
   interface fua_rt_probe_map
     module procedure fua_rt_probe_map_i4_1d
     module procedure fua_rt_probe_map_i4_2d
@@ -170,6 +209,66 @@ module fua_rt_mod
   end interface fua_rt_probe_map
 
 contains
+
+
+  logical function fua_rt_should_probe_csr(loop_idx)
+    integer(c_int32_t), intent(in) :: loop_idx
+    fua_rt_should_probe_csr = fua_rt_should_probe_csr_c(loop_idx) /= 0
+  end function fua_rt_should_probe_csr
+
+  ! lb..ub: rows iterated. row_lb, col_lb: the arrays' own lower bounds.
+  subroutine fua_rt_probe_csr(loop_idx, lb, ub, row, row_lb, col, col_lb)
+    integer(c_int32_t), intent(in) :: loop_idx
+    integer, intent(in) :: lb, ub, row_lb, col_lb
+    integer(c_int32_t), intent(in) :: row(:), col(:)
+    integer(c_int32_t), allocatable :: r(:), c(:)
+    if (ub < lb .or. lb < row_lb) return
+    if (ub + 1 - row_lb + 1 > size(row)) return
+    r = row(lb - row_lb + 1 : ub + 1 - row_lb + 1)
+    c = col
+    call fua_rt_probe_csr_c(loop_idx, int(lb, c_int64_t), int(ub, c_int64_t), &
+        r, c, int(col_lb, c_int64_t), size(col, kind=c_int64_t))
+  end subroutine fua_rt_probe_csr
+
+  subroutine fua_rt_probe_csr_value_r8(loop_idx, k, val, val_lb)
+    integer(c_int32_t), intent(in) :: loop_idx, k
+    real(c_double), intent(in) :: val(:)
+    integer, intent(in) :: val_lb
+    real(c_double), allocatable :: v(:)
+    v = val
+    call fua_rt_probe_csr_value_c(loop_idx, k, v, int(val_lb, c_int64_t), &
+        size(val, kind=c_int64_t))
+  end subroutine fua_rt_probe_csr_value_r8
+
+  subroutine fua_rt_probe_csr_value_r4(loop_idx, k, val, val_lb)
+    integer(c_int32_t), intent(in) :: loop_idx, k
+    real(c_float), intent(in) :: val(:)
+    integer, intent(in) :: val_lb
+    real(c_double), allocatable :: v(:)
+    v = real(val, c_double)
+    call fua_rt_probe_csr_value_c(loop_idx, k, v, int(val_lb, c_int64_t), &
+        size(val, kind=c_int64_t))
+  end subroutine fua_rt_probe_csr_value_r4
+
+  subroutine fua_rt_loop_enter_range_i4(loop_idx, lb, ub, step)
+    integer(c_int32_t), intent(in) :: loop_idx
+    integer(c_int32_t), intent(in) :: lb, ub
+    integer(c_int32_t), intent(in), optional :: step
+    integer(c_int64_t) :: st
+    st = 1_c_int64_t
+    if (present(step)) st = int(step, c_int64_t)
+    call fua_rt_loop_enter(loop_idx, int(lb, c_int64_t), int(ub, c_int64_t), st)
+  end subroutine fua_rt_loop_enter_range_i4
+
+  subroutine fua_rt_loop_enter_range_i8(loop_idx, lb, ub, step)
+    integer(c_int32_t), intent(in) :: loop_idx
+    integer(c_int64_t), intent(in) :: lb, ub
+    integer(c_int64_t), intent(in), optional :: step
+    integer(c_int64_t) :: st
+    st = 1_c_int64_t
+    if (present(step)) st = step
+    call fua_rt_loop_enter(loop_idx, lb, ub, st)
+  end subroutine fua_rt_loop_enter_range_i8
 
   pure function fua_rt_i8_v_i1(x) result(r)
     integer(c_int8_t), intent(in) :: x

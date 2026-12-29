@@ -83,9 +83,11 @@ struct RuntimeLoopRecord {
   int64_t minTrip = 0;
   int64_t maxTrip = 0;
   uint64_t wallNs = 0;
+  uint64_t selfNs = 0; // excludes instrumented loops nested inside
   std::vector<RuntimeBoundObs> bounds;
   std::vector<RuntimeCallCtxObs> callContexts;
   std::vector<RuntimeArgRecord> args;
+  std::optional<RuntimeCsrProbe> csr;
 };
 
 struct RuntimeProcRecord {
@@ -96,6 +98,7 @@ struct RuntimeProcRecord {
   int32_t sourceLine = 0;
   uint64_t invocations = 0;
   uint64_t wallNs = 0;
+  uint64_t selfNs = 0;
 };
 
 struct RuntimeProfile {
@@ -114,6 +117,7 @@ struct RuntimeProfile {
 };
 
 struct RuntimeLoopView {
+  size_t profileIndex = 0; // same for all call contexts of one source loop
   bool exercised = false;
   uint64_t invocations = 0;
   uint64_t totalIters = 0;
@@ -121,6 +125,7 @@ struct RuntimeLoopView {
   int64_t maxTrip = 0;
   double wallTimeMs = 0.0;
   double wallTimePct = 0.0;
+  double selfTimeMs = 0.0;
   std::vector<RuntimeBoundObs> bounds;
   std::vector<RuntimeCallCtxObs> callContexts;
   std::vector<RuntimeArgRecord> args;
@@ -170,7 +175,23 @@ struct RuntimeMapObservation {
   std::vector<std::string> matchingTargetSets;
 };
 
+// Program time split without double counting. Each source loop counts once,
+// under the least favourable classification among its call contexts.
+struct RuntimeCoverage {
+  struct Bucket {
+    std::string name;
+    uint64_t selfNs = 0;
+    size_t loops = 0;
+  };
+  std::vector<Bucket> buckets; // descending time
+  uint64_t outsideLoopsNs = 0; // in instrumented procedures, outside any loop
+  uint64_t unattributedNs = 0; // never inside an instrumented region
+  uint64_t programNs = 0;
+};
+
 struct RuntimeFusionResult {
+  RuntimeCoverage coverage;
+  std::vector<std::string> exercisedProcs; // symbols
   bool loaded = false;
   std::string profilePath;
   int mpiRank = 0;

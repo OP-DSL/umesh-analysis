@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -64,11 +65,11 @@ struct HandleAccessKey {
 };
 
 struct StorageRegistry {
-  std::unordered_map<std::string, StorageObject> objects;
+  std::map<std::string, StorageObject> objects;
   // Map handle key (e.g. "handle:_QMdataapi_types_modTdata_t[3]%raddr") -> StorageObject::id
-  std::unordered_map<std::string, std::string> handleToStorageId;
+  std::map<std::string, std::string> handleToStorageId;
   // Pointer-binding helper summaries per function symbol
-  std::unordered_map<std::string, PointerBindSummary> pointerBindHelpers;
+  std::map<std::string, PointerBindSummary> pointerBindHelpers;
 
   StorageObject &getOrCreate(const std::string &id,
                              const std::string &displayName,

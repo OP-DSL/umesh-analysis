@@ -142,4 +142,41 @@ if(FUA_FLANG_EXECUTABLE)
       --fua-opt "$<TARGET_FILE:fua-opt>"
       --flang-root "${_fua_flang_root}"
   )
+
+  add_test(
+    NAME e2e_loop_patterns
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_loop_patterns.py"
+      --fua-analyze "$<TARGET_FILE:fua-analyze>"
+      --fixture-dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      --flang-root "${_fua_flang_root}"
+  )
+
+  add_test(
+    NAME e2e_runtime_csr
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_runtime_csr.py"
+      --fua-extract "${CMAKE_SOURCE_DIR}/tools/fua-extract/fua_extract.py"
+      --fua-analyze "$<TARGET_FILE:fua-analyze>"
+      --fua-instrument "${CMAKE_SOURCE_DIR}/tools/fua-instrument/fua_instrument.py"
+      --fua-opt "$<TARGET_FILE:fua-opt>"
+      --fixture-dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      --flang-root "${_fua_flang_root}"
+  )
+
+  add_test(
+    NAME e2e_ownership
+    COMMAND ${FUA_PYTHON_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_ownership.py"
+      --fua-extract "${CMAKE_SOURCE_DIR}/tools/fua-extract/fua_extract.py"
+      --fua-analyze "$<TARGET_FILE:fua-analyze>"
+      --fua-instrument "${CMAKE_SOURCE_DIR}/tools/fua-instrument/fua_instrument.py"
+      --fua-ownership "${CMAKE_SOURCE_DIR}/tools/fua-ownership/fua_ownership.py"
+      --fua-trace-diff "${CMAKE_SOURCE_DIR}/tools/fua-trace/fua_trace_diff.py"
+      --fua-opt "$<TARGET_FILE:fua-opt>"
+      --fixture-dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      --flang-root "${_fua_flang_root}"
+  )
+  set_tests_properties(e2e_runtime_csr e2e_ownership
+    PROPERTIES SKIP_RETURN_CODE 77)
 endif()

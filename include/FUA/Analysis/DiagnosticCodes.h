@@ -54,6 +54,7 @@ inline constexpr const char *E_INVERTED_ARITY_OUTER_LOOP =
     "E_INVERTED_ARITY_OUTER_LOOP";
 inline constexpr const char *E_DYNAMIC_SET_ITERATION =
     "E_DYNAMIC_SET_ITERATION";
+inline constexpr const char *W_AMBIGUOUS_LOOP_NEST = "W_AMBIGUOUS_LOOP_NEST";
 
 // Control flow & side effects
 inline constexpr const char *E_DYNAMIC_ALLOC_IN_LOOP =

@@ -681,6 +681,18 @@ static std::vector<CFGNaturalLoop> detectCFGLoops(mlir::func::FuncOp funcOp) {
       }
     }
   }
+  // The body sets are ordered by address; put blocks in program order so that
+  // results do not vary between runs.
+  std::unordered_map<mlir::Block *, size_t> position;
+  for (CFGNaturalLoop &nl : loops)
+    if (nl.header && !position.count(nl.header))
+      for (mlir::Block &b : *nl.header->getParent())
+        position.emplace(&b, position.size());
+  for (CFGNaturalLoop &nl : loops)
+    std::sort(nl.blocks.begin(), nl.blocks.end(),
+              [&](mlir::Block *x, mlir::Block *y) {
+                return position.at(x) < position.at(y);
+              });
   return loops;
 }
 
@@ -691,6 +703,7 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
   inv.displayName = demangleFlangSymbol(inv.symName);
   inv.sourceLoc = formatSourceLoc(funcOp.getLoc());
   inv.sourceLine = extractSourceLine(funcOp.getLoc());
+  inv.sourceFile = extractSourceFile(funcOp.getLoc());
   inv.isDeclaration = funcOp.isDeclaration() || funcOp.getBlocks().empty();
   if (inv.isDeclaration)
     return inv;
@@ -922,6 +935,14 @@ FunctionInventory buildFunctionInventory(mlir::func::FuncOp funcOp) {
         ci.isIndirect = true;
       }
       for (mlir::Value arg : call.getArgs())
+        ci.operands.push_back(arg);
+      inv.calls.push_back(std::move(ci));
+    } else if (auto disp = llvm::dyn_cast<fir::DispatchOp>(op)) {
+      CallSiteInfo ci;
+      ci.callOp = op;
+      ci.sourceLoc = formatSourceLoc(op->getLoc());
+      ci.isIndirect = true;
+      for (mlir::Value arg : disp.getArgs())
         ci.operands.push_back(arg);
       inv.calls.push_back(std::move(ci));
     } else if (auto fcall = llvm::dyn_cast<mlir::func::CallOp>(op)) {

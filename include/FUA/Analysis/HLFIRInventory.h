@@ -93,6 +93,7 @@ struct FunctionInventory {
   std::string symName;
   std::string displayName;
   std::string sourceLoc;
+  std::string sourceFile;
   unsigned sourceLine = 0;
   bool isDeclaration = false;
   bool hasUnregisteredOps = false;

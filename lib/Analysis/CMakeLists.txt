@@ -1,6 +1,9 @@
 add_mlir_library(FUAAnalysis
   PARTIAL_SOURCES_INTENDED
   SymbolicExpr.cpp
+  UpdatePattern.cpp
+  CsrAnalysis.cpp
+  ConversionAspects.cpp
   HLFIRInventory.cpp
   LoopAccessAnalysis.cpp
   ProjectManifest.cpp

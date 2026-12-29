@@ -9,6 +9,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -59,8 +60,8 @@ struct WholeProgram {
   std::vector<LoadedUnit> units;
 
   // Quick lookup tables across all loaded units
-  std::unordered_map<std::string, FunctionInventory *> funcBySymbol;
-  std::unordered_map<std::string, fir::GlobalOp> globalBySymbol;
+  std::map<std::string, FunctionInventory *> funcBySymbol;
+  std::map<std::string, fir::GlobalOp> globalBySymbol;
   std::unordered_map<std::string, std::string> stubModuleCategory;
   // Map from MLIR Function sym -> LoadedUnit index
   std::unordered_map<std::string, size_t> funcToUnitIdx;

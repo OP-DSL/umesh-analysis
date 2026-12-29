@@ -378,6 +378,13 @@ runWholeProgramLoopAnalysis(const WholeProgram &wp, const DomainHints &hints,
       opts.calleeLookup = [&](llvm::StringRef callee) {
         return res.calleeSummaries.lookup(callee);
       };
+      opts.inventoryLookup =
+          [&](llvm::StringRef callee) -> const FunctionInventory * {
+        auto it = wp.funcBySymbol.find(callee.str());
+        return it == wp.funcBySymbol.end() || it->second->isDeclaration
+                   ? nullptr
+                   : it->second;
+      };
       opts.isPermutationMap = [&](llvm::StringRef key, llvm::StringRef name) {
         if (hints.isPermutationHint(name) || hints.isPermutationHint(key))
           return true;

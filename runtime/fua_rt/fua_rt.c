@@ -21,11 +21,13 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "fua_rt.h"
+#include "fua_rt_own.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -98,12 +100,32 @@ typedef struct {
   fua_map_probe_t map_probe;
 } fua_arg_slot_t;
 
+#define FUA_CSR_MAX_VALUES 8
+#define FUA_CSR_MAX_SAMPLES 7 /* invocations 1, 2, 4, ..., 64 */
+
+typedef struct {
+  int32_t samples;
+  double max_sym_diff;  /* max |a(i,k) - a(k,i)| / max(|.|,|.|) */
+  double max_anti_diff; /* max |a(i,k) + a(k,i)| / max(|.|,|.|) */
+} fua_csr_value_t;
+
+typedef struct {
+  int32_t samples;
+  int64_t rows, entries, min_row, max_row;
+  int64_t diagonal;   /* entries (i,i) */
+  int64_t external;   /* column outside the iterated rows, e.g. halo */
+  int64_t duplicates; /* repeated column within a row */
+  int64_t unpaired;   /* (i,k) present, (k,i) absent */
+  fua_csr_value_t values[FUA_CSR_MAX_VALUES];
+} fua_csr_probe_t;
+
 typedef struct {
   uint64_t invocations;
   uint64_t total_iters;
   int64_t min_trip;
   int64_t max_trip;
   uint64_t wall_ns;
+  uint64_t self_ns; /* wall_ns minus instrumented loops/procs nested inside */
   int32_t num_bounds;
   int32_t bounds_overflow;
   fua_bound_obs_t bounds[FUA_MAX_BOUNDS];
@@ -111,6 +133,7 @@ typedef struct {
   int32_t ctxs_overflow;
   fua_ctx_obs_t ctxs[FUA_MAX_CTXS];
   fua_arg_slot_t args[FUA_MAX_ARGS];
+  fua_csr_probe_t *csr;
 } fua_loop_stat_t;
 
 typedef struct {
@@ -121,6 +144,8 @@ typedef struct {
 typedef struct {
   uint64_t invocations;
   uint64_t wall_ns;
+  uint64_t self_ns; /* time outside instrumented loops and callees */
+  uint64_t missed_exits; /* frames found open after the procedure returned */
   int32_t num_edges;
   fua_edge_stat_t edges[FUA_MAX_EDGES_PER_PROC];
 } fua_proc_stat_t;
@@ -135,12 +160,14 @@ typedef struct {
 typedef struct {
   int32_t loop_idx;
   uint64_t start_ns;
+  uint64_t child_ns;
   int32_t ctx_slot;
 } fua_loop_frame_t;
 
 typedef struct {
   int32_t proc_idx;
   uint64_t start_ns;
+  uint64_t child_ns;
   int32_t loop_depth_at_entry;
 } fua_proc_frame_t;
 
@@ -359,6 +386,11 @@ static void fua_rt_init_impl(void) {
       g_procs_cap = nprocs;
   }
 
+  fua_own_init();
+  fua_trace_init(g_out_path);
+  if (fua_own_on)
+    g_sample_maps = 0; /* probes read arrays from the host */
+
   g_initialized = 1;
   if (g_install_signals)
     fua_install_signal_handlers();
@@ -433,6 +465,7 @@ void fua_rt_track_alloc(uintptr_t ptr, uint64_t bytes) {
   fua_ensure_init();
   if (g_disabled)
     return;
+  fua_own_alloc(ptr, bytes);
   /* Allocate the tracking table outside g_lock so no critical section ever
    * invokes malloc/calloc while holding g_lock. */
   fua_alloc_rec_t *fresh = NULL;
@@ -469,7 +502,10 @@ void fua_rt_track_alloc(uintptr_t ptr, uint64_t bytes) {
 }
 
 void fua_rt_track_free(uintptr_t ptr) {
-  if (ptr == 0 || !g_initialized || g_disabled || !g_allocs)
+  if (ptr == 0 || !g_initialized || g_disabled)
+    return;
+  fua_own_free(ptr);
+  if (!g_allocs)
     return;
   fua_lock();
   for (uint32_t i = 0; i < g_alloc_count; ++i) {
@@ -481,10 +517,50 @@ void fua_rt_track_free(uintptr_t ptr) {
   fua_unlock();
 }
 
+void fua_own_region(int32_t *proc, int32_t *loop) {
+  *proc = tl_proc_depth > 0 ? tl_proc_stack[tl_proc_depth - 1].proc_idx : -1;
+  /* Loops of callers do not belong to the current procedure. */
+  int32_t from = tl_proc_depth > 0
+                     ? tl_proc_stack[tl_proc_depth - 1].loop_depth_at_entry
+                     : 0;
+  *loop = tl_loop_depth > from ? tl_loop_stack[tl_loop_depth - 1].loop_idx : -1;
+}
+
+/* Charge a finished region to the innermost region still open. */
+static void charge_parent(uint64_t elapsed) {
+  int32_t proc_ld =
+      tl_proc_depth > 0 ? tl_proc_stack[tl_proc_depth - 1].loop_depth_at_entry
+                        : -1;
+  if (tl_loop_depth > 0 && tl_loop_depth > proc_ld)
+    tl_loop_stack[tl_loop_depth - 1].child_ns += elapsed;
+  else if (tl_proc_depth > 0)
+    tl_proc_stack[tl_proc_depth - 1].child_ns += elapsed;
+}
+
+/* Frames above the given depths were left without an exit hook (`if (x) return`,
+ * EXIT, GOTO). What they were charged belongs to the region now closing. */
+static uint64_t collect_leaked(int32_t loop_from, int32_t proc_from) {
+  uint64_t ns = 0;
+  for (int32_t i = loop_from; i < tl_loop_depth; ++i)
+    ns += tl_loop_stack[i].child_ns;
+  for (int32_t i = proc_from; i < tl_proc_depth; ++i)
+    ns += tl_proc_stack[i].child_ns;
+  return ns;
+}
+
+static void count_missed_exits(int32_t proc_from) {
+  for (int32_t i = proc_from; i < tl_proc_depth; ++i)
+    __atomic_fetch_add(&g_procs[tl_proc_stack[i].proc_idx].missed_exits, 1,
+                       __ATOMIC_RELAXED);
+}
+
 void fua_rt_loop_enter(int32_t loop_idx, int64_t lb, int64_t ub, int64_t step) {
   fua_ensure_init();
   if (g_disabled || loop_idx < 0 || loop_idx >= g_loops_cap)
     return;
+
+  if (fua_own_on)
+    fua_own_loop_end(tl_loop_depth); /* a loop left without its exit hook */
 
   uint64_t t0 = fua_now_ns();
   int64_t trip = compute_trip_count(lb, ub, step);
@@ -555,8 +631,11 @@ void fua_rt_loop_enter(int32_t loop_idx, int64_t lb, int64_t ub, int64_t step) {
   if (tl_loop_depth < FUA_LOOP_STACK_MAX) {
     tl_loop_stack[tl_loop_depth].loop_idx = loop_idx;
     tl_loop_stack[tl_loop_depth].start_ns = t0;
+    tl_loop_stack[tl_loop_depth].child_ns = 0;
     tl_loop_stack[tl_loop_depth].ctx_slot = ctx_slot;
     tl_loop_depth++;
+    if (fua_own_on)
+      fua_own_loop_begin(loop_idx, tl_loop_depth - 1);
   }
 }
 
@@ -581,10 +660,25 @@ void fua_rt_loop_exit(int32_t loop_idx) {
           ? (t1 - tl_loop_stack[match].start_ns)
           : 0;
   int32_t ctx_slot = tl_loop_stack[match].ctx_slot;
+  /* Procedures entered inside this loop have returned by now. */
+  int32_t procs_left = tl_proc_depth;
+  while (procs_left > 0 &&
+         tl_proc_stack[procs_left - 1].loop_depth_at_entry > match)
+    procs_left--;
+  uint64_t child =
+      tl_loop_stack[match].child_ns + collect_leaked(match + 1, procs_left);
+  count_missed_exits(procs_left);
+  tl_proc_depth = procs_left;
+  if (fua_trace_on)
+    fua_trace_end(loop_idx, match + 1);
   tl_loop_depth = match;
+  if (fua_own_on)
+    fua_own_loop_end(tl_loop_depth);
+  charge_parent(elapsed);
 
   fua_lock();
   g_loops[loop_idx].wall_ns += elapsed;
+  g_loops[loop_idx].self_ns += elapsed > child ? elapsed - child : 0;
   if (ctx_slot >= 0 && ctx_slot < g_loops[loop_idx].num_ctxs)
     g_loops[loop_idx].ctxs[ctx_slot].wall_ns += elapsed;
   fua_unlock();
@@ -597,6 +691,13 @@ void fua_rt_record_arg(int32_t loop_idx, int32_t slot, uintptr_t base_addr,
   if (g_disabled || loop_idx < 0 || loop_idx >= g_loops_cap || slot < 0 ||
       slot >= FUA_MAX_ARGS || base_addr == 0)
     return;
+  if (fua_trace_on)
+    fua_trace_arg(loop_idx, slot, tl_loop_depth, base_addr, total_elems,
+                  elem_bytes);
+  if (fua_own_on)
+    fua_own_arg(loop_idx, slot, base_addr,
+                (uint64_t)(total_elems > 0 ? total_elems : 0) *
+                    (uint64_t)(elem_bytes > 0 ? elem_bytes : 0));
 
   int32_t clamped_rank = rank < 0 ? 0 : (rank > FUA_MAX_DIMS ? FUA_MAX_DIMS : rank);
   int64_t clean_dims[FUA_MAX_DIMS];
@@ -669,8 +770,11 @@ void fua_rt_proc_enter(int32_t proc_idx) {
   if (tl_proc_depth < FUA_PROC_STACK_MAX) {
     tl_proc_stack[tl_proc_depth].proc_idx = proc_idx;
     tl_proc_stack[tl_proc_depth].start_ns = t0;
+    tl_proc_stack[tl_proc_depth].child_ns = 0;
     tl_proc_stack[tl_proc_depth].loop_depth_at_entry = tl_loop_depth;
     tl_proc_depth++;
+    if (fua_own_on)
+      fua_own_loop_end(tl_loop_depth);
   }
 }
 
@@ -691,6 +795,8 @@ void fua_rt_proc_exit(int32_t proc_idx) {
 
   /* Unwind any loop frames left open by early RETURN / GOTO inside this proc. */
   int32_t entry_ld = tl_proc_stack[match].loop_depth_at_entry;
+  uint64_t child =
+      tl_proc_stack[match].child_ns + collect_leaked(entry_ld, match + 1);
   if (tl_loop_depth > entry_ld)
     tl_loop_depth = entry_ld;
 
@@ -698,10 +804,143 @@ void fua_rt_proc_exit(int32_t proc_idx) {
       (t1 >= tl_proc_stack[match].start_ns)
           ? (t1 - tl_proc_stack[match].start_ns)
           : 0;
+  count_missed_exits(match + 1);
   tl_proc_depth = match;
+  if (fua_own_on)
+    fua_own_loop_end(tl_loop_depth);
+  charge_parent(elapsed);
 
   fua_lock();
   g_procs[proc_idx].wall_ns += elapsed;
+  g_procs[proc_idx].self_ns += elapsed > child ? elapsed - child : 0;
+  fua_unlock();
+}
+
+/* ---- CSR probe -----------------------------------------------------------
+ * Called just after fua_rt_loop_enter on a row loop. The transpose position of
+ * every entry is kept until the next probe so that value arrays can be tested
+ * against it. Single-threaded use: loops are entered outside parallel regions. */
+static struct {
+  int32_t loop_idx;
+  int64_t nnz;
+  int64_t first; /* first entry number, native numbering */
+  int64_t *transpose; /* -1: diagonal, external or unpaired */
+} g_csr = {-1, 0, 0, NULL};
+
+int32_t fua_rt_should_probe_csr(int32_t loop_idx) {
+  if (!g_initialized || g_disabled || !g_sample_maps || loop_idx < 0 ||
+      loop_idx >= g_loops_cap)
+    return 0;
+  uint64_t n = g_loops[loop_idx].invocations;
+  if (n == 0 || n > (1u << (FUA_CSR_MAX_SAMPLES - 1)))
+    return 0;
+  return (n & (n - 1)) == 0;
+}
+
+/* row[0..nrow]: native entry numbers of the rows lb..ub, plus end.
+ * col[0..]: columns, col[0] belongs to entry `col_base`. */
+void fua_rt_probe_csr_c(int32_t loop_idx, int64_t lb, int64_t ub,
+                        const int32_t *row, const int32_t *col,
+                        int64_t col_base, int64_t ncol) {
+  int64_t n = ub - lb + 1;
+  g_csr.loop_idx = -1;
+  if (n <= 0 || loop_idx < 0 || loop_idx >= g_loops_cap)
+    return;
+  int64_t first = row[0], last = row[n] - 1, nnz = last - first + 1;
+  if (nnz <= 0 || first < col_base || last - col_base >= ncol)
+    return;
+  int64_t *tr = (int64_t *)realloc(g_csr.transpose, (size_t)nnz * sizeof *tr);
+  if (!tr)
+    return;
+  g_csr.transpose = tr;
+  const int32_t *c = col - col_base; /* index by native entry number */
+  fua_csr_probe_t p;
+  memset(&p, 0, sizeof p);
+  p.rows = n;
+  p.entries = nnz;
+  p.min_row = INT64_MAX;
+  for (int64_t i = 0; i < n; ++i) {
+    int64_t b = row[i], e = row[i + 1];
+    int64_t len = e - b;
+    if (len < 0)
+      return; /* not CSR after all */
+    if (len < p.min_row)
+      p.min_row = len;
+    if (len > p.max_row)
+      p.max_row = len;
+    for (int64_t j = b; j < e; ++j) {
+      int64_t k = c[j];
+      tr[j - first] = -1;
+      if (k == lb + i) {
+        p.diagonal++;
+        continue;
+      }
+      if (k < lb || k > ub) {
+        p.external++;
+        continue;
+      }
+      for (int64_t q = b; q < j; ++q)
+        if (c[q] == k) {
+          p.duplicates++;
+          break;
+        }
+      int64_t found = -1;
+      for (int64_t q = row[k - lb]; q < row[k - lb + 1]; ++q)
+        if (c[q] == lb + i) {
+          found = q;
+          break;
+        }
+      if (found < 0)
+        p.unpaired++;
+      else
+        tr[j - first] = found - first;
+    }
+  }
+  fua_lock();
+  fua_loop_stat_t *st = &g_loops[loop_idx];
+  if (!st->csr)
+    st->csr = (fua_csr_probe_t *)calloc(1, sizeof *st->csr);
+  if (st->csr) {
+    p.samples = st->csr->samples + 1;
+    memcpy(p.values, st->csr->values, sizeof p.values);
+    *st->csr = p;
+    g_csr.loop_idx = loop_idx;
+    g_csr.nnz = nnz;
+    g_csr.first = first;
+  }
+  fua_unlock();
+}
+
+void fua_rt_probe_csr_value_c(int32_t loop_idx, int32_t k, const double *val,
+                              int64_t val_base, int64_t nval) {
+  if (g_csr.loop_idx != loop_idx || loop_idx < 0 || k < 0 ||
+      k >= FUA_CSR_MAX_VALUES)
+    return;
+  if (g_csr.first < val_base || g_csr.first + g_csr.nnz > val_base + nval)
+    return;
+  const double *v = val + (g_csr.first - val_base);
+  double sym = 0, anti = 0;
+  for (int64_t j = 0; j < g_csr.nnz; ++j) {
+    int64_t t = g_csr.transpose[j];
+    if (t < 0)
+      continue;
+    double a = v[j], b = v[t];
+    double m = fabs(a) > fabs(b) ? fabs(a) : fabs(b);
+    if (m == 0)
+      continue;
+    double ds = fabs(a - b) / m, da = fabs(a + b) / m;
+    if (ds > sym)
+      sym = ds;
+    if (da > anti)
+      anti = da;
+  }
+  fua_lock();
+  fua_csr_value_t *cv = &g_loops[loop_idx].csr->values[k];
+  cv->samples++;
+  if (sym > cv->max_sym_diff)
+    cv->max_sym_diff = sym;
+  if (anti > cv->max_anti_diff)
+    cv->max_anti_diff = anti;
   fua_unlock();
 }
 
@@ -1015,7 +1254,7 @@ static void fua_rt_dump_locked(int interrupted_sig, int allow_repeat) {
   for (int32_t i = 0; i < g_loops_cap; ++i) {
     if (g_loops[i].invocations > 0) {
       exercised_loops++;
-      tracked_loop_ns += g_loops[i].wall_ns;
+      tracked_loop_ns += g_loops[i].self_ns;
     }
   }
   int32_t exercised_procs = 0;
@@ -1084,6 +1323,10 @@ static void fua_rt_dump_locked(int interrupted_sig, int allow_repeat) {
     wb_put_u64(&wb, ps->invocations);
     wb_puts(&wb, ", \"wall_ns\": ");
     wb_put_u64(&wb, ps->wall_ns);
+    wb_puts(&wb, ", \"self_ns\": ");
+    wb_put_u64(&wb, ps->self_ns);
+    wb_puts(&wb, ", \"missed_exits\": ");
+    wb_put_u64(&wb, ps->missed_exits);
     wb_puts(&wb, ", \"callees\": [");
     int32_t nedges = clamp_i32(ps->num_edges, FUA_MAX_EDGES_PER_PROC);
     for (int32_t e = 0; e < nedges; ++e) {
@@ -1142,6 +1385,55 @@ static void fua_rt_dump_locked(int interrupted_sig, int allow_repeat) {
     wb_puts(&wb, "      \"wall_ns\": ");
     wb_put_u64(&wb, ls->wall_ns);
     wb_puts(&wb, ",\n");
+    wb_puts(&wb, "      \"self_ns\": ");
+    wb_put_u64(&wb, ls->self_ns);
+    wb_puts(&wb, ",\n");
+
+    if (ls->csr) {
+      const fua_csr_probe_t *cp = ls->csr;
+      wb_puts(&wb, "      \"csr_probe\": {\"samples\": ");
+      wb_put_i64(&wb, cp->samples);
+      wb_puts(&wb, ", \"rows\": ");
+      wb_put_i64(&wb, cp->rows);
+      wb_puts(&wb, ", \"entries\": ");
+      wb_put_i64(&wb, cp->entries);
+      wb_puts(&wb, ", \"min_row\": ");
+      wb_put_i64(&wb, cp->min_row);
+      wb_puts(&wb, ", \"max_row\": ");
+      wb_put_i64(&wb, cp->max_row);
+      wb_puts(&wb, ", \"diagonal\": ");
+      wb_put_i64(&wb, cp->diagonal);
+      wb_puts(&wb, ", \"external\": ");
+      wb_put_i64(&wb, cp->external);
+      wb_puts(&wb, ", \"duplicates\": ");
+      wb_put_i64(&wb, cp->duplicates);
+      wb_puts(&wb, ", \"unpaired\": ");
+      wb_put_i64(&wb, cp->unpaired);
+      wb_puts(&wb, ", \"values\": [");
+      for (int32_t k = 0, nv = 0; k < FUA_CSR_MAX_VALUES; ++k) {
+        const fua_csr_value_t *cv = &cp->values[k];
+        if (!cv->samples)
+          continue;
+        if (nv++)
+          wb_puts(&wb, ", ");
+        /* Integers, since the dump may run in a signal handler: units of
+         * 1e-15, saturated. */
+        wb_puts(&wb, "{\"index\": ");
+        wb_put_i64(&wb, k);
+        wb_puts(&wb, ", \"samples\": ");
+        wb_put_i64(&wb, cv->samples);
+        wb_puts(&wb, ", \"sym_diff_e15\": ");
+        wb_put_i64(&wb, cv->max_sym_diff < 1e3
+                            ? (int64_t)(cv->max_sym_diff * 1e15 + 0.999)
+                            : INT64_MAX);
+        wb_puts(&wb, ", \"anti_diff_e15\": ");
+        wb_put_i64(&wb, cv->max_anti_diff < 1e3
+                            ? (int64_t)(cv->max_anti_diff * 1e15 + 0.999)
+                            : INT64_MAX);
+        wb_putc(&wb, '}');
+      }
+      wb_puts(&wb, "]},\n");
+    }
 
     /* Bounds */
     wb_puts(&wb, "      \"bounds\": [");
@@ -1501,5 +1793,7 @@ __attribute__((constructor)) static void fua_rt_ctor(void) {
 }
 
 __attribute__((destructor)) static void fua_rt_fini(void) {
+  fua_own_dump(g_out_path);
+  fua_trace_close();
   fua_rt_dump_now();
 }
