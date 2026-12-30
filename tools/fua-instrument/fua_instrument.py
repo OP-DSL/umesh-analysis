@@ -2046,19 +2046,28 @@ def main() -> int:
         f"{len(modified_files)} file(s) ({len(instrumented_procs)} proc(s), "
         f"{len(skipped)} skipped)"
     )
+    # Inside a container the paths below do not exist on the build machine.
+    contained = any(
+        os.environ.get(v) for v in ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER")
+    ) or Path("/.dockerenv").exists()
+    host = "${STAGED_DIR}" if contained else str(out_root)
+    rt_host = f"{host}/fua_rt"
     print(f"[fua-instrument] Runtime staged at: {rt_dst}")
     print(f"[fua-instrument] Manifest written:  {manifest_path}")
     print("")
     print("Next steps on your Cray / Intel build machine:")
+    if contained:
+        print(f"  STAGED_DIR is the host directory that is bound to {out_root}.")
     print(f"  1. Build the FUA runtime with your native compilers:")
-    print(f"       FC=ftn CC=cc {rt_dst}/build_fua_rt.sh")
+    print(f"       FC=ftn CC=cc {rt_host}/build_fua_rt.sh")
     print(f"     (or FC=ifx CC=icx / FC=ifort CC=icc)")
-    print(f"  2. Build your application in '{out_root}' adding:")
-    print(f"       Fortran flag: -I{rt_dst}")
-    print(f"       Link flag:    {rt_dst}/libfua_rt.a -lpthread")
+    print(f"  2. Build your application in '{host}' adding:")
+    print(f"       Fortran flag: -I{rt_host}")
+    print(f"       Link flag:    {rt_host}/libfua_rt.a -lpthread")
+    print(f"       (add -Wl,--export-dynamic if you will use LD_PRELOAD)")
     print(f"  3. Run your configuration (rank 0 writes fua_runtime_rank0.json on exit):")
     print(f"       FUA_RT_OUT=/path/to/out/runtime ./your_app <args>")
-    print(f"     (optional: prepend LD_PRELOAD={rt_dst}/libfua_rt_preload.so to track WORK/malloc pools)")
+    print(f"     (optional: prepend LD_PRELOAD={rt_host}/libfua_rt_preload.so to track WORK/malloc pools)")
     print(f"  4. Fuse runtime results back into fua-analyze:")
     print(f"       fua-analyze --manifest project.fua.json \\")
     print(f"         --runtime-profile /path/to/out/runtime/fua_runtime_rank0.json \\")

@@ -2,14 +2,26 @@
 
 All steps work on a copy of the source and leave the original untouched. Results are deterministic: the same input gives byte-identical reports.
 
+The commands use the container and the directories of [APPTAINER.md](APPTAINER.md); `fua` is only a shorthand here:
+
+```bash
+export SRC_DIR=/path/to/source OUT_DIR=/path/to/output STAGED_DIR=/path/to/instrumented_src
+export SIF=/path/to/umesh-analysis.sif
+mkdir -p "$OUT_DIR" "$STAGED_DIR"
+fua() { apptainer exec --cleanenv --containall \
+  --bind "${SRC_DIR}:/work/src:ro,${OUT_DIR}:/work/out,${STAGED_DIR}:/work/staged" "$SIF" "$@"; }
+```
+
+Without the container, call the tools directly and use your own paths instead of `/work/...`.
+
 ## 1. Static report
 
 ```bash
-fua-extract scan SRC --out-dir ext ...            # as in the README
-fua-analyze --manifest ext/project.fua.json --out-dir rep
+fua fua-extract scan /work/src --out-dir /work/out/extract --project-name MyCode   # flags: APPTAINER.md
+fua fua-analyze --manifest /work/out/extract/project.fua.json --out-dir /work/out/report
 ```
 
-`rep/codebase_aspects.md` (and `.json`) holds only counts, percentages and fixed vocabulary, with no names, paths or literals from the code. It lists what each loop needs before it can be converted, the diagnostics that block most loops, how loops name their data, CSR loops, and MPI and procedure-pointer use.
+`report/codebase_aspects.md` (and `.json`) holds only counts, percentages and fixed vocabulary, with no names, paths or literals from the code. It lists what each loop needs before it can be converted, the diagnostics that block most loops, how loops name their data, CSR loops, and MPI and procedure-pointer use.
 
 | Remedy | Meaning |
 |---|---|
@@ -25,13 +37,22 @@ fua-analyze --manifest ext/project.fua.json --out-dir rep
 ## 2. Profile
 
 ```bash
-fua-instrument --src SRC --map rep/codebase_map.json --out-dir inst
-FC=... CC=... inst/fua_rt/build_fua_rt.sh          # then build inst with the flags it prints
-FUA_RT_OUT=rt ./app
-fua-analyze --manifest ext/project.fua.json --runtime-profile rt/fua_runtime_rank0.json --out-dir fused
+fua fua-instrument --src /work/src --map /work/out/report/codebase_map.json --out-dir /work/staged --force
+
+# On the host, with the compilers of your application. The script is in the staged copy:
+FC=ftn CC=cc "${STAGED_DIR}/fua_rt/build_fua_rt.sh"
+# Build the application in ${STAGED_DIR}, adding
+#   compile: -I${STAGED_DIR}/fua_rt
+#   link:    ${STAGED_DIR}/fua_rt/libfua_rt.a -lpthread
+
+mkdir -p "${OUT_DIR}/runtime"
+FUA_RT_OUT="${OUT_DIR}/runtime" srun ./your_app
+
+fua fua-analyze --manifest /work/out/extract/project.fua.json \
+  --runtime-profile /work/out/runtime/fua_runtime_rank0.json --out-dir /work/out/report_fused
 ```
 
-The tables in `fused/codebase_aspects.md` now carry the share of run time. Times exclude nested loops and called procedures.
+The tables in `report_fused/codebase_aspects.md` now carry the share of run time. Times exclude nested loops and called procedures.
 
 **CSR loops.** `csr_loops` in the map says whether a row loop can become an edge loop and what that does to the operation count. The count comes from evaluating the loop body for a pair (i,k) in both orientations. The profile adds whether the graph is symmetric and whether the values are.
 
@@ -43,6 +64,9 @@ The tables in `fused/codebase_aspects.md` now carry the share of run time. Times
 | `entry_loop` | a direct loop over the nonzeros |
 | `keep_in_solver` | a recurrence |
 | `already_edge_loop` | visits each pair once |
+| `inspect` | not decided; `why_other` or `why_not_evaluated` says why |
+
+Every loop with `E_VARIABLE_ARITY_CSR` has an entry for each inner loop concerned. `row_form: unmatched` marks those whose bounds are not `row(i)`-like, for example because the row number comes from another array. The same source loop can appear several times in `loops` (once per call context) but only once here.
 
 Flop counts ignore memory effects and the cost of colouring or atomics.
 
@@ -51,11 +75,18 @@ Flop counts ignore memory effects and the cost of colouring or atomics.
 Finds where `host_begin`/`host_end` belong, before converting anything. Convertible loops act as the device: an array they write is closed to the host, and the next host access traps, is recorded and let through. Results do not change.
 
 ```bash
-fua-instrument --src SRC --map fused/codebase_map.json --out-dir inst --all-procs
-# build as before, linking with -Wl,--export-dynamic
-FUA_RT_OUT=own FUA_RT_OWNERSHIP=1 LD_PRELOAD=inst/fua_rt/libfua_rt_preload.so ./app
-fua_ownership.py own/fua_ownership_rank*.json --out-dir own
+fua fua-instrument --src /work/src --map /work/out/report_fused/codebase_map.json \
+  --out-dir /work/staged --force --all-procs
+# Build the runtime and the application as before, and add -Wl,--export-dynamic when linking
+
+mkdir -p "${OUT_DIR}/ownership"
+FUA_RT_OUT="${OUT_DIR}/ownership" FUA_RT_OWNERSHIP=1 \
+  LD_PRELOAD="${STAGED_DIR}/fua_rt/libfua_rt_preload.so" ./your_app
+
+fua bash -c 'fua_ownership.py /work/out/ownership/fua_ownership_rank*.json --out-dir /work/out/ownership'
 ```
+
+The container has no `addr2line` and cannot see the executable, so procedures are named but source lines are not. To get the lines, run `tools/fua-ownership/fua_ownership.py` of this repository on the host (Python 3.8 or later).
 
 `ownership_summary.md` has counts only. `ownership.md` names the procedures and arrays, and lists loops that touched arrays missing from their declaration.
 
@@ -70,10 +101,14 @@ Limits:
 ## 4. Comparing two builds loop by loop
 
 ```bash
-FUA_RT_OUT=a FUA_RT_TRACE=1 ./app_ref
-FUA_RT_OUT=a2 FUA_RT_TRACE=1 ./app_ref             # to find what is not reproducible
-FUA_RT_OUT=b FUA_RT_TRACE=1 ./app_new
-fua_trace_diff.py --table inst/fua_rt/fua_rt_table.c a/fua_trace_rank0.bin b/fua_trace_rank0.bin --repeat a2/fua_trace_rank0.bin
+mkdir -p "${OUT_DIR}"/trace_{ref,ref2,new}
+FUA_RT_OUT="${OUT_DIR}/trace_ref"  FUA_RT_TRACE=1 ./app_ref
+FUA_RT_OUT="${OUT_DIR}/trace_ref2" FUA_RT_TRACE=1 ./app_ref    # to find what is not reproducible
+FUA_RT_OUT="${OUT_DIR}/trace_new"  FUA_RT_TRACE=1 ./app_new
+
+fua fua_trace_diff.py --table /work/staged/fua_rt/fua_rt_table.c \
+  /work/out/trace_ref/fua_trace_rank0.bin /work/out/trace_new/fua_trace_rank0.bin \
+  --repeat /work/out/trace_ref2/fua_trace_rank0.bin
 ```
 
 Reports the first loop, array and execution whose result differs bitwise, and the largest differences in norms. Both programs must contain the same instrumented loops. Use the same compiler and flags on both sides: contraction to FMA alone changes many results.

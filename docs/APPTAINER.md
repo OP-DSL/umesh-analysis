@@ -182,6 +182,7 @@ To discover which loops and paths actually execute for a specific run configurat
 ```bash
 # 3a. Stage a FULL instrumented copy of the source tree (original SRC_DIR stays read-only)
 export STAGED_DIR=/path/to/instrumented_src
+mkdir -p "$STAGED_DIR"
 apptainer exec --cleanenv --containall \
   --bind "${SRC_DIR}:/work/src:ro,${OUT_DIR}:/work/out,${STAGED_DIR}:/work/staged" \
   "$SIF" \
@@ -191,13 +192,15 @@ apptainer exec --cleanenv --containall \
     --out-dir /work/staged \
     --force
 
-# 3b. On the host Cray/Intel build environment, build the portable runtime library:
+# 3b. On the host (not in the container), build the portable runtime library with the
+#     compilers of your application. fua-instrument puts the script into STAGED_DIR:
 FC=ftn CC=cc "${STAGED_DIR}/fua_rt/build_fua_rt.sh"
 # (or FC=ifx CC=icx / FC=ifort CC=icc)
 
 # 3c. Compile your application inside ${STAGED_DIR} with your normal build system, adding:
 #   Fortran flag: -I${STAGED_DIR}/fua_rt
 #   Link flag:    ${STAGED_DIR}/fua_rt/libfua_rt.a -lpthread
+#   (and -Wl,--export-dynamic if you will use LD_PRELOAD)
 
 # 3d. Run your configuration (zero runtime I/O; rank 0 dumps JSON on normal exit,
 # Ctrl+C / SIGINT, Slurm SIGTERM, or live snapshot on SIGUSR1):
@@ -226,7 +229,8 @@ apptainer exec --cleanenv --containall \
 Runtime environment variables supported by `libfua_rt`:
 - `FUA_RT_OUT=<dir_or_json>`: Where to write `fua_runtime_rank0.json` (default: current directory).
 - `FUA_RT_ALL_RANKS=1`: Dump one JSON per MPI rank instead of rank 0 only (auto-detects `PALS_RANKID`, `PMI_RANK`, `SLURM_PROCID`, `OMPI_COMM_WORLD_RANK`).
-- `FUA_RT_SAMPLE_MAPS=0`: Disable one-shot integer map min/max/permutation probing.
+- `FUA_RT_SAMPLE_MAPS=0`: Disable map and CSR probing.
+- `FUA_RT_OWNERSHIP=1`, `FUA_RT_TRACE=1`: Ownership rehearsal and loop-result trace, see [CONVERSION.md](CONVERSION.md).
 - `FUA_RT_NO_SIGNALS=1`: Disable automatic `SIGINT` (`Ctrl+C`), `SIGTERM`, and `SIGUSR1` signal handlers (by default, `libfua_rt` writes an atomic async-signal-safe JSON profile on `SIGINT`/`SIGTERM` before chaining to the previous handler, and writes a live snapshot without exiting on `SIGUSR1`).
 - `FUA_RT_DISABLE=1`: Instant zero-overhead runtime kill-switch.
 
@@ -243,6 +247,7 @@ After Step 2 completes on the host under `"$OUT_DIR/report"`:
 | `report/mesh_graph.dot` | **Yes — keep internal** | Graphviz mesh connectivity graph (`dot -Tsvg mesh_graph.dot -o mesh.svg`) |
 | `report/codebase.op2map.mlir` | **Yes — keep internal** | Verified `op2map` MLIR catalog |
 | `report/raised_loops.umesh.mlir` | **Yes — keep internal** | `op2-mlir` `umesh`-dialect IR verifiable with `umesh-opt` |
+| `report/codebase_aspects.md`, `.json` | **No (counts and fixed vocabulary only)** | What each loop needs before it can be converted, see [CONVERSION.md](CONVERSION.md) |
 | `report/redacted_diagnostics/llm_diagnostics_bundle.md` | **No (zero-leak audited)** | Safe to copy out for LLM-assisted analyzer debugging |
 | `report/redacted_diagnostics/reproducers/*.anon.mlir` | **No (zero-leak audited)** | Standalone anonymized HLFIR reproducers (unused OOP struct fields pruned) |
 
