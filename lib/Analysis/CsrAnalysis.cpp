@@ -807,6 +807,7 @@ std::vector<CsrLoopInfo> analyzeCsrLoops(const FunctionInventory &inv) {
     info.outerLine = extractSourceLine(outer.getLoc());
     info.innerLine = extractSourceLine(inner.getLoc());
     info.outerOp = outer;
+    info.innerOp = inner;
     if (lo.ok && lo.array.key == hi.array.key &&
         hi.rowShift == lo.rowShift + 1)
       info.rowForm = "offsets";
@@ -1053,6 +1054,68 @@ std::vector<CsrLoopInfo> analyzeCsrLoops(const FunctionInventory &inv) {
     out.push_back(std::move(info));
   }
   return out;
+}
+
+namespace {
+
+// `e` without added or subtracted constants.
+const SymbolicExpr *stripShift(const SymbolicExpr *e) {
+  while (e) {
+    if (e->kind == ExprKind::Affine && e->affineScale == 1 && e->affineBase)
+      e = e->affineBase.get();
+    else if (e->kind == ExprKind::Binary &&
+             (e->binOp == BinaryOp::Add || e->binOp == BinaryOp::Sub) &&
+             e->rhs && e->rhs->kind == ExprKind::ConstInt)
+      e = e->lhs.get();
+    else if (e->kind == ExprKind::Binary && e->binOp == BinaryOp::Add &&
+             e->lhs && e->lhs->kind == ExprKind::ConstInt)
+      e = e->rhs.get();
+    else
+      break;
+  }
+  return e;
+}
+
+std::string whyUnmatched(const AnalyzedLoop &outer,
+                         const AnalyzedLoop::VariableArityLoop &v) {
+  const SymbolicExpr *lo = stripShift(v.lower.get());
+  const SymbolicExpr *hi = stripShift(v.upper.get());
+  auto isRead = [](const SymbolicExpr *e) {
+    return e && e->kind == ExprKind::ArrayRead;
+  };
+  for (const SymbolicExpr *e : {lo, hi})
+    if (e && e->indirectionDepth() >= 2 && e->dependsOnLoopIV(v.outerLoopId))
+      return "row number is itself read from an array";
+  if (!isRead(hi))
+    return isRead(lo) ? "only the lower bound is an array element"
+                      : "bound combines an array element with other values";
+  if (!isRead(lo) && !(lo && lo->kind == ExprKind::ConstInt))
+    return "lower bound is neither constant nor an array element";
+  auto parent = v.op->getParentOfType<fir::DoLoopOp>();
+  if (!parent || parent.getOperation() != outer.anchorOp)
+    return "another loop lies between the row loop and the entry loop";
+  return "bounds reach the loop in a form that is not recognised";
+}
+
+} // namespace
+
+CsrLoopInfo
+describeUnmatchedCsrLoop(const AnalyzedLoop &outer,
+                         const AnalyzedLoop::VariableArityLoop &v) {
+  CsrLoopInfo info;
+  info.funcSym = outer.enclosingFuncSym;
+  info.funcDisplay = outer.enclosingFuncDisplay;
+  info.sourceFile = outer.sourceFile;
+  info.outerLine = outer.sourceLine;
+  info.innerLine = extractSourceLine(v.op->getLoc());
+  info.outerOp = outer.anchorOp;
+  info.innerOp = v.op;
+  info.rowForm = "unmatched";
+  info.rowExpr = (v.lower ? v.lower->toString() : "?") + ".." +
+                 (v.upper ? v.upper->toString() : "?");
+  info.whyOther = whyUnmatched(outer, v);
+  info.whyNotEvaluated = info.whyOther;
+  return info;
 }
 
 } // namespace fua

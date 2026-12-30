@@ -216,6 +216,8 @@ contains
     fua_rt_should_probe_csr = fua_rt_should_probe_csr_c(loop_idx) /= 0
   end function fua_rt_should_probe_csr
 
+  ! Copies are allocated explicitly: allocation on assignment is an option of
+  ! some compilers (Cray -e w, Intel -assume realloc_lhs).
   ! lb..ub: rows iterated. row_lb, col_lb: the arrays' own lower bounds.
   subroutine fua_rt_probe_csr(loop_idx, lb, ub, row, row_lb, col, col_lb)
     integer(c_int32_t), intent(in) :: loop_idx
@@ -224,8 +226,9 @@ contains
     integer(c_int32_t), allocatable :: r(:), c(:)
     if (ub < lb .or. lb < row_lb) return
     if (ub + 1 - row_lb + 1 > size(row)) return
-    r = row(lb - row_lb + 1 : ub + 1 - row_lb + 1)
-    c = col
+    allocate(r(ub - lb + 2), c(size(col)))
+    r(:) = row(lb - row_lb + 1 : ub + 1 - row_lb + 1)
+    c(:) = col
     call fua_rt_probe_csr_c(loop_idx, int(lb, c_int64_t), int(ub, c_int64_t), &
         r, c, int(col_lb, c_int64_t), size(col, kind=c_int64_t))
   end subroutine fua_rt_probe_csr
@@ -235,7 +238,8 @@ contains
     real(c_double), intent(in) :: val(:)
     integer, intent(in) :: val_lb
     real(c_double), allocatable :: v(:)
-    v = val
+    allocate(v(size(val)))
+    v(:) = val
     call fua_rt_probe_csr_value_c(loop_idx, k, v, int(val_lb, c_int64_t), &
         size(val, kind=c_int64_t))
   end subroutine fua_rt_probe_csr_value_r8
@@ -245,7 +249,8 @@ contains
     real(c_float), intent(in) :: val(:)
     integer, intent(in) :: val_lb
     real(c_double), allocatable :: v(:)
-    v = real(val, c_double)
+    allocate(v(size(val)))
+    v(:) = real(val, c_double)
     call fua_rt_probe_csr_value_c(loop_idx, k, v, int(val_lb, c_int64_t), &
         size(val, kind=c_int64_t))
   end subroutine fua_rt_probe_csr_value_r4

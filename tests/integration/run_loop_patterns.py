@@ -42,6 +42,13 @@ def main() -> int:
             loops = {l["source_line"]: l for l in cmap["loops"]
                      if l["loop_kind"] == "do_loop"}
             csr = {c["source_line"]: c for c in cmap["csr_loops"]}
+            listed = {(c["enclosing_func"], c["source_line"])
+                      for c in cmap["csr_loops"]}
+            for l in cmap["loops"]:
+                if any(i["code"] == "E_VARIABLE_ARITY_CSR" for i in l["issues"]
+                       ) and (l["enclosing_func"], l["source_line"]) not in listed:
+                    errors.append(f"{src.name}:{l['source_line']}: variable "
+                                  "arity without a csr_loops entry")
             for no, line in enumerate(src.read_text().splitlines(), 1):
                 where = f"{src.name}:{no}"
                 if line.startswith("!"):
@@ -57,6 +64,12 @@ def main() -> int:
                     checked += 1
                     if have != want:
                         errors.append(f"{where}: want {want}, got {have}")
+                if m := re.search(r"! unmatched: (.*)$", line):
+                    got = csr.get(no)
+                    have = got and got["row_form"] == "unmatched" and got["why_other"]
+                    checked += 1
+                    if have != m.group(1):
+                        errors.append(f"{where}: want {m.group(1)!r}, got {have!r}")
                 if m := re.search(r"! csr: (.*)$", line):
                     want = tuple(m.group(1).split())
                     got = csr.get(no)

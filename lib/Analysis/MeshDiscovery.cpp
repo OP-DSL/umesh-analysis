@@ -985,6 +985,20 @@ MeshModel runMeshDiscovery(const WholeProgram &wp,
         if (!drivers.count(info.outerOp) || info.rowForm == "offsets")
           model.csrLoops.push_back(std::move(info));
 
+  // Every loop reported as variable arity gets an entry, once per source loop.
+  std::set<std::pair<const mlir::Operation *, const mlir::Operation *>> listed;
+  for (const CsrLoopInfo &c : model.csrLoops)
+    listed.emplace(c.outerOp, c.innerOp);
+  for (const AnalyzedLoop &lp : model.loops)
+    for (const AnalyzedLoop::VariableArityLoop &v : lp.variableArityLoops)
+      if (listed.emplace(lp.anchorOp, v.op).second) {
+        CsrLoopInfo info = describeUnmatchedCsrLoop(lp, v);
+        if (drivers.count(lp.anchorOp))
+          info.whyOther = info.whyNotEvaluated =
+              "outer loop only drives the loops inside it";
+        model.csrLoops.push_back(std::move(info));
+      }
+
   // Two diagnostics the CSR structure explains: `row(i+1)` is not a stencil,
   // and a(j) is written by the one row that owns entry j.
   std::unordered_map<const mlir::Operation *, std::vector<const CsrLoopInfo *>>

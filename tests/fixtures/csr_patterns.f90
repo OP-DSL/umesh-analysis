@@ -2,6 +2,7 @@
 ! analyzer must report for it:
 !   expect: <classification> <nest role> [<diagnostic code> ...]
 !   csr:    <kind> <verdict>
+!   unmatched: <why the row loop was not analysed>
 module csrm
   implicit none
   type mat
@@ -105,6 +106,35 @@ subroutine asm(n,row,col,x,a)   ! writes nnz values directly
   do i=1,n  ! csr: entry_update entry_loop
     do j=row(i),row(i+1)-1
       a(j)=x(i)*x(col(j))
+    end do
+  end do
+end subroutine
+subroutine renumbered(n,perm,row,col,a,x,y)
+  integer,intent(in)::n,perm(:),row(:),col(:); real(8)::a(:),x(n),y(n); integer::ii,i,j
+  do ii=1,n  ! unmatched: row number is itself read from an array
+    i=perm(ii)
+    do j=row(i),row(i+1)-1
+      y(i)=y(i)+a(j)*x(col(j))
+    end do
+  end do
+end subroutine
+subroutine running(n,cnt,a,y)
+  integer,intent(in)::n,cnt(:); real(8)::a(:),y(n); integer::i,j,off
+  off=0
+  do i=1,n  ! unmatched: bound combines an array element with other values
+    do j=off+1,off+cnt(i)
+      y(i)=y(i)+a(j)
+    end do
+    off=off+cnt(i)
+  end do
+end subroutine
+subroutine components(n,row,col,a,x,y)
+  integer,intent(in)::n,row(:),col(:); real(8)::a(:),x(3,n),y(3,n); integer::i,j,d
+  do i=1,n  ! unmatched: another loop lies between the row loop and the entry loop
+    do d=1,3
+      do j=row(i),row(i+1)-1
+        y(d,i)=y(d,i)+a(j)*x(d,col(j))
+      end do
     end do
   end do
 end subroutine

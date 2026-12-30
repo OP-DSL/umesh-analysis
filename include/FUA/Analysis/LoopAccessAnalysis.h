@@ -97,6 +97,14 @@ struct AnalyzedLoop {
     bool callsLargeLoops = false; // some callee contains non-small loops
   } nest;
 
+  // Inner loops behind E_VARIABLE_ARITY_CSR.
+  struct VariableArityLoop {
+    mlir::Operation *op = nullptr;
+    ExprPtr lower, upper;
+    int outerLoopId = -1; // this loop's id within `lower` and `upper`
+  };
+  std::vector<VariableArityLoop> variableArityLoops;
+
   std::vector<AnalyzedAccess> accesses;
   std::vector<DiagnosticItem> issues;
   mlir::op2map::LoopClassification classification =
