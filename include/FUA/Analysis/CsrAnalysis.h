@@ -17,6 +17,7 @@
 #define FUA_ANALYSIS_CSRANALYSIS_H
 
 #include "FUA/Analysis/HLFIRInventory.h"
+#include "FUA/Analysis/LoopAccessAnalysis.h"
 
 #include <optional>
 #include <string>
@@ -56,8 +57,11 @@ struct CsrLoopInfo {
   unsigned outerLine = 0;
   unsigned innerLine = 0;
   mlir::Operation *outerOp = nullptr;
+  mlir::Operation *innerOp = nullptr;
 
-  std::string rowForm; // "offsets" | "start_end" | "counts"
+  // "offsets" | "start_end" | "counts", or "unmatched": reported as variable
+  // arity, but not a row loop this analysis can take apart (see whyOther).
+  std::string rowForm;
   std::string rowName, rowExpr;
   std::string colName, colExpr;
   // What the entries hold: "neighbor_ids" | "edge_ids" | "none"
@@ -104,6 +108,11 @@ struct CsrLoopInfo {
 };
 
 std::vector<CsrLoopInfo> analyzeCsrLoops(const FunctionInventory &inv);
+
+// Entry for a variable-arity loop that analyzeCsrLoops did not match. The
+// reason contains no names from the code.
+CsrLoopInfo describeUnmatchedCsrLoop(const AnalyzedLoop &outer,
+                                     const AnalyzedLoop::VariableArityLoop &v);
 
 } // namespace fua
 

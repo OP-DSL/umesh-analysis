@@ -391,7 +391,9 @@ CodebaseAspects computeAspects(const WholeProgram &wp, const MeshModel &model,
   out.size["dats"] = model.dats.size();
 
   for (const CsrLoopInfo &c : model.csrLoops) {
-    auto &s = out.csr[c.kind + " -> " + c.verdict];
+    // The reasons are fixed phrases and IR operation names.
+    std::string why = c.whyOther.empty() ? "" : " (" + c.whyOther + ")";
+    auto &s = out.csr[c.kind + why + " -> " + c.verdict];
     s.count++;
     s.selfNs += static_cast<uint64_t>(c.selfMs * 1e6);
   }

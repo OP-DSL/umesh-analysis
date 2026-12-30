@@ -872,6 +872,11 @@ private:
       addIssueUnique(result_.issues,
                      {diag::E_VARIABLE_ARITY_CSR, DiagnosticSeverity::Error,
                       detail, "fir.do_loop"});
+      if (llvm::none_of(result_.variableArityLoops, [&](const auto &v) {
+            return v.op == nestedLoop.getOperation();
+          }))
+        result_.variableArityLoops.push_back(
+            {nestedLoop.getOperation(), lbExpr, ubExpr, primaryLoopId_});
       // Record reads of the CSR count/offset arrays!
       if (ubExpr)
         recordImplicitArrayReadsFromExpr(ubExpr, nestedLoop);
